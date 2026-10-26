@@ -101,6 +101,16 @@ DS_FLIP_LONG_SL_PCT = 8.0 / 100
 DS_FLIP_LONG_CAPITAL = 30.0
 DS_FLIP_LONG_DCA1_CAPITAL = 60.0
 
+# --- Double Sure RED/BUY override based on 24h % change (mirror of flip-long) ---
+# A red-candle (Falling Three) Double Sure normally BUYs. When the coin's 24h
+# change is above 0 and ETH is SIDEWAYS or BEARISH, flip the BUY to a SHORT
+# instead. (ETH BULLISH keeps the plain BUY.) DCA1 sits at the red big
+# candle's open price, same idea as flip-long.
+DS_FLIP_SHORT_TP_PCT = 2.0 / 100
+DS_FLIP_SHORT_SL_PCT = 8.0 / 100
+DS_FLIP_SHORT_CAPITAL = 30.0
+DS_FLIP_SHORT_DCA1_CAPITAL = 60.0
+
 # --- Volatility flag thresholds ---
 # Any signal flagged as HIGH VOLATILITY or SHARP MOVE is now rejected
 # outright (no trade is opened). Together the two flags cover every signal
@@ -560,7 +570,7 @@ def check_eth_ema_sync(signal_time):
     return len(conflicts) == 0, conflicts, last3
 
 # === TREND-BASED TRADE PLAN ===
-def determine_scheme(eth_trend_now, is_long, is_reversal, is_double_sure, is_double_sure_dump=False, is_double_sure_flip_long=False):
+def determine_scheme(eth_trend_now, is_long, is_reversal, is_double_sure, is_double_sure_dump=False, is_double_sure_flip_long=False, is_double_sure_flip_short=False):
     """
     Single source of truth for which capital/DCA/TP scheme a signal uses.
     Used both to pick the initial entry margin (before the order is placed)
@@ -570,13 +580,15 @@ def determine_scheme(eth_trend_now, is_long, is_reversal, is_double_sure, is_dou
         return 'double_sure_dump'
     if is_double_sure_flip_long:
         return 'double_sure_flip_long'
+    if is_double_sure_flip_short:
+        return 'double_sure_flip_short'
     if is_double_sure:
         return 'double_sure'
     if eth_trend_now == "BULLISH" and is_long and not is_reversal:
         return 'bullish_long'
     return 'sideways'
 
-def compute_trade_plan(symbol, eth_trend_now, side, is_reversal, big_open, ref_price, is_double_sure=False, is_double_sure_red=False, pattern=None, big_high=None, is_double_sure_dump=False, is_double_sure_flip_long=False):
+def compute_trade_plan(symbol, eth_trend_now, side, is_reversal, big_open, ref_price, is_double_sure=False, is_double_sure_red=False, pattern=None, big_high=None, is_double_sure_dump=False, is_double_sure_flip_long=False, is_double_sure_flip_short=False):
     """
     Decides which DCA/TP scheme a trade uses, and computes the initial
     levels for it.
@@ -584,11 +596,15 @@ def compute_trade_plan(symbol, eth_trend_now, side, is_reversal, big_open, ref_p
     ref_price = filled_price (order succeeded) or last known ticker/entry
     price (InsufficientFunds fallback, order never filled).
 
-    Three schemes:
+    Schemes:
       - 'double_sure': the double-wick / big-candle override SHORT/BUY.
         Color-dependent TP structure. For the RED-candle (BUY) case (always
         a Falling Three), TP is the red big candle's OPEN price at every
         stage (initial, after DCA1, after DCA2).
+      - 'double_sure_dump' / 'double_sure_flip_long': green-candle overrides
+        driven by 24h change.
+      - 'double_sure_flip_short': red-candle override (24h change > 0 and
+        ETH sideways/bearish) - the BUY is flipped to a SHORT.
       - 'bullish_long': ETH-bullish trend, continuation LONG (Rising Three,
         non-reversal, buy side) only.
       - 'sideways': everything else that reaches this point.
@@ -597,7 +613,7 @@ def compute_trade_plan(symbol, eth_trend_now, side, is_reversal, big_open, ref_p
     All price values are rounded to the symbol's tick size.
     """
     is_long = side == 'buy'
-    dca_scheme = determine_scheme(eth_trend_now, is_long, is_reversal, is_double_sure, is_double_sure_dump, is_double_sure_flip_long)
+    dca_scheme = determine_scheme(eth_trend_now, is_long, is_reversal, is_double_sure, is_double_sure_dump, is_double_sure_flip_long, is_double_sure_flip_short)
 
     if dca_scheme == 'double_sure_dump':
         tp_pct = DS_DUMP_TP_PCT
@@ -606,6 +622,11 @@ def compute_trade_plan(symbol, eth_trend_now, side, is_reversal, big_open, ref_p
         sl_reference_price = ref_price
     elif dca_scheme == 'double_sure_flip_long':
         tp_pct = DS_FLIP_LONG_TP_PCT
+        dca1_level = big_open
+        dca2_level = None
+        sl_reference_price = ref_price
+    elif dca_scheme == 'double_sure_flip_short':
+        tp_pct = DS_FLIP_SHORT_TP_PCT
         dca1_level = big_open
         dca2_level = None
         sl_reference_price = ref_price
@@ -633,7 +654,8 @@ def compute_trade_plan(symbol, eth_trend_now, side, is_reversal, big_open, ref_p
         sl_reference_price = ref_price
 
     # Double Sure BET, RED candle (BUY, Falling Three): TP is always the red
-    # big candle's OPEN price, at every stage.
+    # big candle's OPEN price, at every stage. (A flipped-to-SHORT trade has
+    # is_double_sure_red = False, so it never takes this branch.)
     if is_double_sure and is_double_sure_red and big_open is not None:
         tp = big_open
     else:
@@ -694,6 +716,8 @@ def compute_projected_tps(sym, tr):
             dca1_capital = DS_DUMP_DCA1_CAPITAL
         elif scheme == 'double_sure_flip_long':
             dca1_capital = DS_FLIP_LONG_DCA1_CAPITAL
+        elif scheme == 'double_sure_flip_short':
+            dca1_capital = DS_FLIP_SHORT_DCA1_CAPITAL
         elif scheme == 'double_sure':
             dca1_capital = DOUBLE_SURE_RED_DCA1_CAPITAL if is_double_sure_red else DOUBLE_SURE_GREEN_DCA1_CAPITAL
         elif scheme == 'bullish_long':
@@ -715,6 +739,8 @@ def compute_projected_tps(sym, tr):
                 tp_pct1 = DS_DUMP_TP_PCT
             elif scheme == 'double_sure_flip_long':
                 tp_pct1 = DS_FLIP_LONG_TP_PCT
+            elif scheme == 'double_sure_flip_short':
+                tp_pct1 = DS_FLIP_SHORT_TP_PCT
             elif scheme == 'double_sure':
                 tp_pct1 = DOUBLE_SURE_GREEN_TP_AFTER_DCA1
             elif scheme == 'bullish_long':
@@ -833,6 +859,8 @@ def build_trade_message(tr, sym, current=None, is_final=False, hit_type=None, ex
         sl_pct = DS_DUMP_SL_PCT
     elif scheme == 'double_sure_flip_long':
         sl_pct = DS_FLIP_LONG_SL_PCT
+    elif scheme == 'double_sure_flip_short':
+        sl_pct = DS_FLIP_SHORT_SL_PCT
     elif scheme == 'bullish_long':
         sl_pct = BULLISH_SL_PCT
     elif scheme == 'double_sure':
@@ -889,6 +917,8 @@ async def sl_monitor_loop():
                         sl_pct = DS_DUMP_SL_PCT
                     elif scheme == 'double_sure_flip_long':
                         sl_pct = DS_FLIP_LONG_SL_PCT
+                    elif scheme == 'double_sure_flip_short':
+                        sl_pct = DS_FLIP_SHORT_SL_PCT
                     elif scheme == 'bullish_long':
                         sl_pct = BULLISH_SL_PCT
                     elif scheme == 'double_sure':
@@ -925,7 +955,7 @@ async def cancel_order_safe(sym, order_id):
         # order may already be filled or cancelled - not fatal
         logging.warning(f"cancel_order {sym} {order_id}: {e}")
 
-async def place_dca_limit_order(sym, side, capital, price, label, leverage=LEVERAGE):
+async def place_dca_limit_order(sym, side, capital, price, label, leverage=LEVERAGE, timeframe='N/A'):
     try:
         amount_raw = (capital * leverage) / price
         amount = round_amount(sym, amount_raw)
@@ -935,7 +965,7 @@ async def place_dca_limit_order(sym, side, capital, price, label, leverage=LEVER
     except ccxt.InsufficientFunds:
         await send_telegram(
             f"⚠️ *{label} LIMIT ORDER NOT PLACED (Insufficient Funds)*\n"
-            f"Symbol: {sym}\nPrice: {price:.6f}\nRequired Margin: ${capital}"
+            f"Symbol: {sym}\nTimeframe: {timeframe}\nPrice: {price:.6f}\nRequired Margin: ${capital}"
         )
         logging.warning(f"Insufficient funds placing {label} for {sym}")
         return None
@@ -943,14 +973,14 @@ async def place_dca_limit_order(sym, side, capital, price, label, leverage=LEVER
         logging.error(f"Place {label} order failed {sym}: {e}")
         return None
 
-async def place_tp_order(sym, side, amount, price):
+async def place_tp_order(sym, side, amount, price, timeframe='N/A'):
     try:
         amount = round_amount(sym, amount)
         if amount <= 0:
             return None
         return await exchange.create_order(sym, 'limit', side, amount, price, {'reduceOnly': True})
     except ccxt.InsufficientFunds:
-        await send_telegram(f"⚠️ *TP ORDER NOT PLACED (Insufficient Funds)*\nSymbol: {sym}\nPrice: {price:.6f}")
+        await send_telegram(f"⚠️ *TP ORDER NOT PLACED (Insufficient Funds)*\nSymbol: {sym}\nTimeframe: {timeframe}\nPrice: {price:.6f}")
         logging.warning(f"Insufficient funds placing TP for {sym}")
         return None
     except Exception as e:
@@ -968,6 +998,8 @@ async def handle_dca_filled(sym, tr, order, stage):
             capital = DS_DUMP_DCA1_CAPITAL if stage == 1 else DS_DUMP_DCA2_CAPITAL
         elif scheme == 'double_sure_flip_long':
             capital = DS_FLIP_LONG_DCA1_CAPITAL
+        elif scheme == 'double_sure_flip_short':
+            capital = DS_FLIP_SHORT_DCA1_CAPITAL
         elif scheme == 'bullish_long':
             capital = BULLISH_DCA1_CAPITAL
         elif scheme == 'double_sure':
@@ -997,6 +1029,8 @@ async def handle_dca_filled(sym, tr, order, stage):
             tp_pct = DS_DUMP_TP_PCT
         elif scheme == 'double_sure_flip_long':
             tp_pct = DS_FLIP_LONG_TP_PCT
+        elif scheme == 'double_sure_flip_short':
+            tp_pct = DS_FLIP_SHORT_TP_PCT
         elif scheme == 'bullish_long':
             tp_pct = BULLISH_TP_AFTER_DCA1_PCT
         elif scheme == 'double_sure':
@@ -1019,7 +1053,7 @@ async def handle_dca_filled(sym, tr, order, stage):
         # replace the resting TP order to cover the new average / full size
         await cancel_order_safe(sym, tr.get('tp_order_id'))
         opposite_side = 'sell' if is_long else 'buy'
-        new_tp_order = await place_tp_order(sym, opposite_side, total_amount, new_tp)
+        new_tp_order = await place_tp_order(sym, opposite_side, total_amount, new_tp, timeframe=tr.get('timeframe', 'N/A'))
         tr['tp_order_id'] = new_tp_order['id'] if new_tp_order else None
 
         save_trades()
@@ -1347,6 +1381,7 @@ async def process_symbol(symbol, timeframe):
     is_double_sure_red = False
     is_double_sure_dump = False
     is_double_sure_flip_long = False
+    is_double_sure_flip_short = False
     day_change_fetched = False
     trade_leverage = LEVERAGE
     upper_w = 0.0
@@ -1420,20 +1455,20 @@ async def process_symbol(symbol, timeframe):
             is_reversal = True
 
             # ==========================
-            # GREEN/SELL overrides based on 24h % change
+            # 24h % change overrides (both candle colours)
             # ==========================
-            # A plain SELL here tends to get stopped out either way a green
-            # Double Sure normally would - so fetch 24h change early and
-            # override into a different scheme before anything else runs.
-            if not is_double_sure_red:
-                try:
-                    ticker = await exchange.fetch_ticker(symbol)
-                    day_change_pct = ticker.get('percentage') or 0.0
-                except Exception as e:
-                    logging.warning(f"fetch_ticker failed for {symbol}: {e}")
-                    day_change_pct = 0.0
-                day_change_fetched = True
+            # Fetch 24h change early and, depending on candle colour, override
+            # into a different scheme before anything else runs.
+            try:
+                ticker = await exchange.fetch_ticker(symbol)
+                day_change_pct = ticker.get('percentage') or 0.0
+            except Exception as e:
+                logging.warning(f"fetch_ticker failed for {symbol}: {e}")
+                day_change_pct = 0.0
+            day_change_fetched = True
 
+            if not is_double_sure_red:
+                # GREEN/SELL (Rising Three): a plain SELL tends to get stopped out
                 if day_change_pct > DS_DUMP_DAY_CHANGE_PCT:
                     is_double_sure_dump = True
                     signal_msg += f" | 🌊 Huge Dump Incoming (24h {day_change_pct:+.1f}%)"
@@ -1446,6 +1481,18 @@ async def process_symbol(symbol, timeframe):
                         is_double_sure_flip_long = True
                         side = 'buy'
                         signal_msg += f" | 🔄 Flipped to LONG (24h {day_change_pct:+.1f}%)"
+            else:
+                # RED/BUY (Falling Three): mirror of the green flip
+                if day_change_pct > 0:
+                    if eth_trend == "BULLISH":
+                        # ETH bullish: BUY only, no flip to SHORT
+                        signal_msg += f" | ETH Bullish → BUY only (24h {day_change_pct:+.1f}%)"
+                    else:
+                        # ETH sideways or bearish: flip the BUY to a SHORT
+                        is_double_sure_flip_short = True
+                        is_double_sure_red = False  # drops the "TP = red candle open" override
+                        side = 'sell'
+                        signal_msg += f" | 🔄 Flipped to SHORT (24h {day_change_pct:+.1f}%)"
 
         # ==========================
         # 30m / 1h: DOUBLE SURE BET ONLY
@@ -1500,7 +1547,7 @@ async def process_symbol(symbol, timeframe):
             return
 
         # 24h % change for this symbol (used for the danger/caution flag; may
-        # already be fetched above for the GREEN/SELL Double Sure overrides)
+        # already be fetched above for the Double Sure 24h overrides)
         if not day_change_fetched:
             try:
                 ticker = await exchange.fetch_ticker(symbol)
@@ -1526,12 +1573,14 @@ async def process_symbol(symbol, timeframe):
         # round-trip - cuts latency between signal detection and order placement.
         entry_price = round_price(symbol, candles[-2][4])
 
-        scheme_for_capital = determine_scheme(eth_trend, side == 'buy', is_reversal, is_double_sure, is_double_sure_dump, is_double_sure_flip_long)
+        scheme_for_capital = determine_scheme(eth_trend, side == 'buy', is_reversal, is_double_sure, is_double_sure_dump, is_double_sure_flip_long, is_double_sure_flip_short)
         if scheme_for_capital == 'double_sure_dump':
             initial_capital = DS_DUMP_INITIAL_CAPITAL
             trade_leverage = DS_DUMP_LEVERAGE
         elif scheme_for_capital == 'double_sure_flip_long':
             initial_capital = DS_FLIP_LONG_CAPITAL
+        elif scheme_for_capital == 'double_sure_flip_short':
+            initial_capital = DS_FLIP_SHORT_CAPITAL
         elif scheme_for_capital == 'double_sure':
             initial_capital = DOUBLE_SURE_RED_INITIAL_CAPITAL if is_double_sure_red else DOUBLE_SURE_CAPITAL
         elif scheme_for_capital == 'bullish_long':
@@ -1551,7 +1600,8 @@ async def process_symbol(symbol, timeframe):
         dca_scheme, tp, dca1_level, dca2_level, sl_reference_price = compute_trade_plan(
             symbol, eth_trend, side, is_reversal, big_open, filled_price, is_double_sure, is_double_sure_red,
             pattern=pattern, big_high=big_high,
-            is_double_sure_dump=is_double_sure_dump, is_double_sure_flip_long=is_double_sure_flip_long
+            is_double_sure_dump=is_double_sure_dump, is_double_sure_flip_long=is_double_sure_flip_long,
+            is_double_sure_flip_short=is_double_sure_flip_short
         )
 
         # Place DCA1 (and DCA2, if this scheme has one) as resting limit orders
@@ -1559,6 +1609,8 @@ async def process_symbol(symbol, timeframe):
             dca1_capital = DS_DUMP_DCA1_CAPITAL
         elif dca_scheme == 'double_sure_flip_long':
             dca1_capital = DS_FLIP_LONG_DCA1_CAPITAL
+        elif dca_scheme == 'double_sure_flip_short':
+            dca1_capital = DS_FLIP_SHORT_DCA1_CAPITAL
         elif dca_scheme == 'double_sure':
             dca1_capital = DOUBLE_SURE_RED_DCA1_CAPITAL if is_double_sure_red else DOUBLE_SURE_GREEN_DCA1_CAPITAL
         elif dca_scheme == 'bullish_long':
@@ -1566,7 +1618,7 @@ async def process_symbol(symbol, timeframe):
         else:
             dca1_capital = SIDEWAYS_DCA1_CAPITAL
 
-        dca1_order = await place_dca_limit_order(symbol, side, dca1_capital, dca1_level, 'DCA1', leverage=trade_leverage)
+        dca1_order = await place_dca_limit_order(symbol, side, dca1_capital, dca1_level, 'DCA1', leverage=trade_leverage, timeframe=timeframe)
 
         dca2_order = None
         if dca2_level is not None:
@@ -1576,10 +1628,10 @@ async def process_symbol(symbol, timeframe):
                 dca2_capital = DOUBLE_SURE_RED_DCA2_CAPITAL if is_double_sure_red else DOUBLE_SURE_GREEN_DCA2_CAPITAL
             else:
                 dca2_capital = SIDEWAYS_DCA2_CAPITAL
-            dca2_order = await place_dca_limit_order(symbol, side, dca2_capital, dca2_level, 'DCA2', leverage=trade_leverage)
+            dca2_order = await place_dca_limit_order(symbol, side, dca2_capital, dca2_level, 'DCA2', leverage=trade_leverage, timeframe=timeframe)
 
         opposite_side = 'sell' if side == 'buy' else 'buy'
-        tp_order = await place_tp_order(symbol, opposite_side, amount, tp)
+        tp_order = await place_tp_order(symbol, opposite_side, amount, tp, timeframe=timeframe)
 
         initial_trade = {
             'side': side,
@@ -1607,7 +1659,7 @@ async def process_symbol(symbol, timeframe):
             'big_open': big_open,   # Double Sure RED/BUY TP target (red big candle's open)
             'big_high': big_high,
             'dca1_level': dca1_level,
-            'dca2_level': dca2_level,  # None for bullish_long scheme
+            'dca2_level': dca2_level,  # None for bullish_long / flip schemes
             'tp_order_id': tp_order['id'] if tp_order else None,
             'dca1_order_id': dca1_order['id'] if dca1_order else None,
             'dca2_order_id': dca2_order['id'] if dca2_order else None,
@@ -1619,6 +1671,7 @@ async def process_symbol(symbol, timeframe):
             'is_double_sure_red': is_double_sure_red,
             'is_double_sure_dump': is_double_sure_dump,
             'is_double_sure_flip_long': is_double_sure_flip_long,
+            'is_double_sure_flip_short': is_double_sure_flip_short,
             'leverage': trade_leverage,
             'upper_wick_pct': upper_w,
             'lower_wick_pct': lower_w,
@@ -1632,21 +1685,24 @@ async def process_symbol(symbol, timeframe):
             open_trades[symbol] = initial_trade
             await asyncio.to_thread(save_trades)
 
-        logging.info(f"Opened {side.upper()} {symbol} | {pattern} {'- Strong Reversal' if is_reversal else '- Continuation'} | scheme={dca_scheme}")
+        logging.info(f"Opened {side.upper()} {symbol} | {timeframe} | {pattern} {'- Strong Reversal' if is_reversal else '- Continuation'} | scheme={dca_scheme}")
 
     except ccxt.InsufficientFunds:
 
         dca_scheme, tp, dca1_level, dca2_level, sl_reference_price = compute_trade_plan(
             symbol, eth_trend, side, is_reversal, big_open, entry_price, is_double_sure, is_double_sure_red,
             pattern=pattern, big_high=big_high,
-            is_double_sure_dump=is_double_sure_dump, is_double_sure_flip_long=is_double_sure_flip_long
+            is_double_sure_dump=is_double_sure_dump, is_double_sure_flip_long=is_double_sure_flip_long,
+            is_double_sure_flip_short=is_double_sure_flip_short
         )
 
-        scheme_for_capital = determine_scheme(eth_trend, side == 'buy', is_reversal, is_double_sure, is_double_sure_dump, is_double_sure_flip_long)
+        scheme_for_capital = determine_scheme(eth_trend, side == 'buy', is_reversal, is_double_sure, is_double_sure_dump, is_double_sure_flip_long, is_double_sure_flip_short)
         if scheme_for_capital == 'double_sure_dump':
             required_margin = DS_DUMP_INITIAL_CAPITAL
         elif scheme_for_capital == 'double_sure_flip_long':
             required_margin = DS_FLIP_LONG_CAPITAL
+        elif scheme_for_capital == 'double_sure_flip_short':
+            required_margin = DS_FLIP_SHORT_CAPITAL
         elif scheme_for_capital == 'double_sure':
             required_margin = DOUBLE_SURE_RED_INITIAL_CAPITAL if is_double_sure_red else DOUBLE_SURE_CAPITAL
         elif scheme_for_capital == 'bullish_long':
@@ -1696,7 +1752,8 @@ async def process_symbol(symbol, timeframe):
             f"⚠️ *INSUFFICIENT FUNDS*\n\n"
             f"Symbol: {symbol}\n"
             f"Side: {side.upper()}\n"
-            f"Pattern: {pattern}\n\n"
+            f"Pattern: {pattern}\n"
+            f"Timeframe: {timeframe}\n\n"
             f"Entry: {entry_price:.6f}\n"
             f"🧩 DCA Orders: DCA1: {dca1_level:.6f} | DCA2: {dca2_str}\n\n"
             f"🎯 TP Path\n"
@@ -1707,7 +1764,7 @@ async def process_symbol(symbol, timeframe):
         )
 
         logging.warning(
-            f"Insufficient funds for initial trade on {symbol}"
+            f"Insufficient funds for initial trade on {symbol} ({timeframe})"
         )
 
     except Exception as e:
@@ -1729,9 +1786,14 @@ async def scan_loop(symbols):
         # 6th/12th tick. Only scan a timeframe when its candle has actually
         # just closed, so 30m/1h don't get hit with wasted API calls every
         # 5 minutes for no new data.
-        now = get_ist_time()
-        minute_of_day = now.hour * 60 + now.minute
-        due_tfs = [tf for tf in TIMEFRAMES if minute_of_day % TF_INTERVAL_MINUTES[tf] == 0]
+        #
+        # Binance candles close on UTC boundaries. IST is UTC+5:30, so using
+        # IST hour/minute for the modulo made the 1h scan fire at xx:00 IST
+        # - 30 minutes AFTER the real 1h close (xx:30 IST). Using the epoch
+        # minute of the scheduled tick keeps every timeframe aligned to the
+        # real candle close.
+        epoch_min = round(wait_until / 60)
+        due_tfs = [tf for tf in TIMEFRAMES if epoch_min % TF_INTERVAL_MINUTES[tf] == 0]
 
         for tf in due_tfs:
             logging.info(f"Scanning {tf}")

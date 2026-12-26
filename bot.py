@@ -1,509 +1,644 @@
 import ccxt.async_support as ccxt
-import asyncio
-import aiohttp
-import time
-import json
-import os
-import logging
+import asyncio, aiohttp, time, json, os, logging, math
 from dotenv import load_dotenv
 from datetime import datetime
 import pytz
-import math
 
-# Load .env
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '.env'))
 
 # === CONFIG ===
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
-TIMEFRAMES = ['5m', '15m', '30m', '1h']
-# How often each timeframe's candle actually closes, in minutes. scan_loop
-# uses this to only scan a timeframe on the tick where its candle has just
-# closed (e.g. 30m every 6th tick, 1h every 12th tick) instead of re-fetching
-# it on every 5-min tick.
 TF_INTERVAL_MINUTES = {'5m': 5, '15m': 15, '30m': 30, '1h': 60}
 CANDLE_LIMIT = 12
 MIN_BIG_BODY_PCT = 1.0
+MAX_BIG_BODY_PCT = 2.0      # bigger candles are never traded
 MAX_SMALL_BODY_PCT = 0.1
 MIN_LOWER_WICK_PCT = 20.0
+DOUBLE_SURE_WICK_PCT = 10.0
+DS_DUMP_DAY_CHANGE_PCT = 20.0
+DS_PUMP_DAY_CHANGE_PCT = -20.0
 BATCH_DELAY = 2.0
 NUM_CHUNKS = 8
-
-# TRADE SETTINGS
 LEVERAGE = 9
-
-# --- Bullish-trend continuation LONG scheme ---
-BULLISH_INITIAL_CAPITAL = 30.0
-BULLISH_DCA1_TRIGGER_PCT = 0.2 / 100   # big-candle open + 0.2%
-BULLISH_DCA1_CAPITAL = 60.0
-BULLISH_TP_AFTER_DCA1_PCT = 0.8 / 100  # from new avg entry
-BULLISH_SL_PCT = 3.5 / 100             # fixed, off big-candle open price
-BULLISH_TP_INITIAL_PCT = 1.0 / 100     # unchanged, no-DCA case
-
-# --- Sideways-trend SHORT scheme (also used for bullish-reversal SHORTs) ---
-SIDEWAYS_INITIAL_CAPITAL = 20.0
-SIDEWAYS_DCA1_TRIGGER_PCT = 1.0 / 100  # from entry price
-SIDEWAYS_DCA1_CAPITAL = 40.0
-SIDEWAYS_TP_AFTER_DCA1_PCT = 0.8 / 100
-SIDEWAYS_DCA2_TRIGGER_PCT = 3.0 / 100  # from entry price (not from DCA1)
-SIDEWAYS_DCA2_CAPITAL = 20.0
-SIDEWAYS_TP_AFTER_DCA2_PCT = 0.6 / 100
-SIDEWAYS_SL_PCT = 5.0 / 100            # fixed, off entry price
-SIDEWAYS_TP_INITIAL_PCT = 0.8 / 100    # no-DCA case
-
-# --- "Double Sure Bet" scheme ---
-# Triggered when the big candle's upper AND lower wick are both >10% of its
-# body, OR the big candle's body is itself >3% (a huge-range candle).
-# Side depends on candle color: RED candle → BUY, GREEN candle → SELL
-DOUBLE_SURE_WICK_PCT = 10.0            # both wicks must exceed this % of body
-DOUBLE_SURE_BIG_CANDLE_PCT = 3.0       # OR: big-candle body % this large
-DOUBLE_SURE_CAPITAL = 30.0             # initial entry margin (GREEN/SELL case)
-DOUBLE_SURE_SL_PCT = 8.0 / 100          # fixed, off entry price
-
-# --- GREEN Candle (SELL) - Decreasing TP as positions add ---
-DOUBLE_SURE_GREEN_TP_INITIAL = 1.0 / 100
-DOUBLE_SURE_GREEN_TP_AFTER_DCA1 = 0.8 / 100
-DOUBLE_SURE_GREEN_TP_AFTER_DCA2 = 0.6 / 100
-DOUBLE_SURE_GREEN_DCA1_TRIGGER_PCT = 1.5 / 100
-DOUBLE_SURE_GREEN_DCA1_CAPITAL = 60.0
-DOUBLE_SURE_GREEN_DCA2_TRIGGER_PCT = 3.0 / 100
-DOUBLE_SURE_GREEN_DCA2_CAPITAL = 20.0
-
-# --- RED Candle (BUY) - Different structure ---
-# TP for this case is always the red big candle's OPEN price (every stage:
-# initial, after DCA1, after DCA2) - the percentage TPs below are only
-# kept for reference / fallback and are not used for TP placement.
-DOUBLE_SURE_RED_INITIAL_CAPITAL = 40.0   # initial entry margin for RED/BUY case
-DOUBLE_SURE_RED_TP_INITIAL = 1.5 / 100
-DOUBLE_SURE_RED_DCA1_TRIGGER_PCT = 1.0 / 100
-DOUBLE_SURE_RED_DCA1_CAPITAL = 40.0
-DOUBLE_SURE_RED_TP_AFTER_DCA1 = 2.0 / 100
-DOUBLE_SURE_RED_DCA2_TRIGGER_PCT = 3.0 / 100
-DOUBLE_SURE_RED_DCA2_CAPITAL = 80.0
-DOUBLE_SURE_RED_TP_AFTER_DCA2 = 1.5 / 100
-
-# --- Double Sure GREEN/SELL overrides based on 24h % change ---
-# A green-candle Double Sure signal normally SELLs. These two variants
-# override that when the 24h change makes a plain SELL likely to get
-# stopped out.
-DS_DUMP_DAY_CHANGE_PCT = 25.0       # 24h change above this -> "Huge Dump Incoming"
-DS_DUMP_LEVERAGE = 5
-DS_DUMP_INITIAL_CAPITAL = 20.0
-DS_DUMP_TP_PCT = 2.0 / 100           # same TP % whether from initial entry or after DCA
-DS_DUMP_SL_PCT = 15.0 / 100
-DS_DUMP_DCA1_TRIGGER_PCT = 1.5 / 100
-DS_DUMP_DCA1_CAPITAL = 20.0
-DS_DUMP_DCA2_TRIGGER_PCT = 6.0 / 100
-DS_DUMP_DCA2_CAPITAL = 20.0
-
-DS_FLIP_LONG_TP_PCT = 2.0 / 100      # 24h change below 0 -> flip the SELL to a LONG instead
-DS_FLIP_LONG_SL_PCT = 8.0 / 100
-DS_FLIP_LONG_CAPITAL = 30.0
-DS_FLIP_LONG_DCA1_CAPITAL = 60.0
-
-# --- Double Sure RED/BUY override based on 24h % change (mirror of flip-long) ---
-# A red-candle (Falling Three) Double Sure normally BUYs. When the coin's 24h
-# change is above 0 and ETH is SIDEWAYS or BEARISH, flip the BUY to a SHORT
-# instead. (ETH BULLISH keeps the plain BUY.) DCA1 sits at the red big
-# candle's open price, same idea as flip-long.
-DS_FLIP_SHORT_TP_PCT = 2.0 / 100
-DS_FLIP_SHORT_SL_PCT = 8.0 / 100
-DS_FLIP_SHORT_CAPITAL = 30.0
-DS_FLIP_SHORT_DCA1_CAPITAL = 60.0
-
-# --- Volatility flag thresholds ---
-# Any signal flagged as HIGH VOLATILITY or SHARP MOVE is now rejected
-# outright (no trade is opened). Together the two flags cover every signal
-# whose big-candle body % exceeds CANDLE_FLAG_PCT.
-CANDLE_FLAG_PCT = 2.0     # big-candle body % change threshold
-DAY_DANGER_PCT = 10.0     # 24h % change threshold for the "danger" tier
-
-TP_CHECK_INTERVAL = 0.5      # SL price-poll interval
-ORDER_CHECK_INTERVAL = 2.0   # DCA1/DCA2/TP resting-limit-order fill-check interval
+TP_CHECK_INTERVAL = 0.5
+ORDER_CHECK_INTERVAL = 2.0
 MAX_OPEN_TRADES = 5
-
 TRADE_FILE = 'open_trades.json'
 CLOSED_TRADE_FILE = 'closed_trades.json'
 ETH_HISTORY_FILE = 'eth_history.json'
-ETH_HISTORY_MAX = 50  # keep last N ETH FILTER snapshots (only last 3 are ever needed per signal)
+ETH_HISTORY_MAX = 50
+IST = pytz.timezone('Asia/Kolkata')
+
+# === SCHEMES ===  dca: (margin, level, TP after it)
+# level: ('open'|'low', 0) = big candle price; ('entry'|'prev', x) = x against you from entry / DCA1
+# TP:    ('avg', x) = x profit from average entry; ('open'|'high'|'mid'|'close', x) = big candle price * (1+x)
+def _s(cap, tp, sl, dca, lev=LEVERAGE):
+    return {'cap': cap, 'tp': tp, 'sl': sl, 'dca': dca, 'lev': lev}
+
+def _pct(cap, tp, sl, legs, lev=LEVERAGE):
+    return _s(cap, ('avg', tp), sl, [(m, ('entry', x), ('avg', t)) for m, x, t in legs], lev)
+
+def _rising_buy(level, sl):
+    return _s(5.0, ('avg', 0.01), sl, [(10.0, (level, 0), ('high', 0)), (10.0, ('prev', 0.025), ('avg', 0.002))])
+
+SCHEMES = {
+    'bullish_long':           _rising_buy('open', 0.035),    # non-DS rising
+    'double_sure_flip_long':  _rising_buy('low', 0.08),      # DS rising buy
+    'double_sure':            _s(5.0, ('avg', 0.01), 0.08,   # DS rising sell
+                                 [(10.0, ('entry', 0.01), ('high', 0)), (10.0, ('prev', 0.025), ('high', 0.002))]),
+    'double_sure_red':        _s(5.0, ('open', 0), 0.08,     # DS falling buy
+                                 [(10.0, ('entry', 0.01), ('mid', 0)), (10.0, ('prev', 0.025), ('close', 0))]),
+    'double_sure_flip_short': _s(5.0, ('avg', 0.01), 0.08,   # DS falling sell
+                                 [(10.0, ('open', 0), ('close', 0)), (10.0, ('prev', 0.025), ('open', 0.002))]),
+    # never opens new trades; kept so an older saved 'sideways' trade is still managed
+    'sideways':               _pct(20.0, 0.008, 0.05, [(40.0, 0.01, 0.008), (20.0, 0.03, 0.006)]),
+}
+
+SCHEMES['double_sure_dump'] = SCHEMES['double_sure']        # same as Rising sell
+SCHEMES['double_sure_pump'] = SCHEMES['double_sure_red']    # same as Falling buy
+
+def cfg(tr):
+    name = tr.get('dca_scheme', 'sideways')
+    if name == 'double_sure' and tr.get('is_double_sure_red'):
+        name = 'double_sure_red'
+    return SCHEMES[name]
+
+def tp_price(tr, spec, avg):
+    ref, x = spec
+    if ref == 'avg':
+        return avg * (1 + x if tr['side'] == 'buy' else 1 - x)
+    price = (tr['big_open'] + tr['big_close']) / 2 if ref == 'mid' else tr[f'big_{ref}']
+    price *= 1 + x
+    if tr['side'] == 'sell' and price >= avg:   # would close at a loss
+        return avg * (1 - 0.002)
+    return price
+
+# === 29 GROUPS ===  (EMA9 and EMA21 moves, EMA gap moves) over the last 3 ETH FILTER messages
+# rule: ETH trend (Bu/Be/Si, SB = Sideways or Bullish), pattern R/F + 24h sign (* = either), B/S, ! = risky
+GROUPS = {
+    1:  ('↓↓', '↑↑', 'Be R+ B, Be R- S, Be F- S, Be F+ B'),
+    2:  ('↓↓', '↓↓', 'Be R+ S, Be R- B, Be F- B, Si R+ S!, Si R- B, Si F+ B, Bu F- B'),
+    3:  ('↑↑', '↓↓', 'Bu R+ S, Bu R- B, Bu F- B, Bu F+ S, Be R- B, Si R+ S, Si R- B, Si F+ B'),
+    4:  ('↑↑', '↑↑', 'Bu R- B, Bu R+ S, Bu F- B, Bu F+ S'),
+    5:  ('↓↓', '↓↑', 'Be R+ B, Be R- S, Be F- S, Be F+ S'),
+    6:  ('↑↓', '↓→', 'Be F- S, Be F+ S, SB R- B'),
+    7:  ('↑↑', '↓↑', 'Be R- B, Bu R+ B, Bu R- B, Bu F+ B, Bu F- S'),
+    8:  ('↓↑', '↑↓', 'Be R+ B, Si R+ S, Si R- B'),
+    9:  ('↑↓', '↑↓', 'Si R+ S, Si F* B'),
+    10: ('↓↑', '↓↑', 'Si R+ B, Bu R+ B, Bu R- B, SB F+ B'),
+    11: ('↓↓', '↑↓', 'Be R- B, Be R+ S'),
+    12: ('↓↓', '↑→', 'Be F+ B, Be F- S, Be R+ S'),
+    13: ('↓↓', '→→', 'Be R+ B, Be R- B, Be F+ S'),
+    14: ('↓↑', '→↓', 'Si R+ S, Si R- B'),
+    15: ('↓↓', '↓→', 'Be R+ S, Be F- B'),
+    16: ('↑↑', '→↑', 'Bu R+ S'),
+    17: ('↓↑', '→→', 'Si R+ S'),
+    18: ('↓↓', '→↓', 'Be R- S'),
+    19: ('↑↑', '↑↓', 'Si R+ B, Bu R+ S, Bu F+ B'),
+    20: ('↑↑', '→↓', 'Bu R- B'),
+    21: ('↑↑', '↓→', 'SB R- B, SB R+ S, SB F+ B'),
+    22: ('↓↑', '↓→', 'Si F+ B, Si F- S'),
+    23: ('↓↓', '→↑', 'Be F+ S, Be R- S'),
+    24: ('↑↓', '→↓', 'Si R+ S, Si F- B'),
+    25: ('↑↓', '↓↓', 'Bu F+ B, Bu F- S'),
+    26: ('↓↑', '→↑', 'Bu F- B'),
+    27: ('↑↑', '↑→', 'Bu R+ S'),
+    28: ('↓↑', '↓↓', 'Si R+ B, Si R- B'),
+    29: ('↑↓', '↓↑', 'Be R+ B, Be F- S'),
+}
+TRENDS = {'Bu': ('BULLISH',), 'Be': ('BEARISH',), 'Si': ('SIDEWAYS',), 'SB': ('SIDEWAYS', 'BULLISH')}
 
 API_KEY = os.getenv('BINANCE_API_KEY')
 API_SECRET = os.getenv('BINANCE_SECRET')
-
 if not API_KEY or not API_SECRET:
     raise ValueError("BINANCE_API_KEY and BINANCE_SECRET must be set")
 
-# Logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 trade_lock = asyncio.Lock()
-
-def get_ist_time():
-    return datetime.now(pytz.timezone('Asia/Kolkata'))
-
-# === TRADE PERSISTENCE ===
-def save_trades():
-    try:
-        with open(TRADE_FILE, 'w') as f:
-            json.dump(open_trades, f, default=str)
-        logging.info(f"Trades saved ({len(open_trades)} open)")
-    except Exception as e:
-        logging.error(f"Save trades error: {e}")
-
-def load_trades():
-    global open_trades
-    try:
-        if os.path.exists(TRADE_FILE):
-            with open(TRADE_FILE, 'r') as f:
-                open_trades = json.load(f)
-            logging.info(f"Loaded {len(open_trades)} open trades")
-    except Exception as e:
-        logging.error(f"Load trades error: {e}")
-        open_trades = {}
-
-def save_eth_history():
-    try:
-        with open(ETH_HISTORY_FILE, 'w') as f:
-            json.dump(eth_history, f)
-    except Exception as e:
-        logging.error(f"Save ETH history error: {e}")
-
-def load_eth_history():
-    global eth_history
-    try:
-        if os.path.exists(ETH_HISTORY_FILE):
-            with open(ETH_HISTORY_FILE, 'r') as f:
-                eth_history = json.load(f)
-            logging.info(f"Loaded {len(eth_history)} ETH history snapshots")
-    except Exception as e:
-        logging.error(f"Load ETH history error: {e}")
-        eth_history = []
-
-def save_closed_trade(closed):
-    try:
-        closed_list = []
-        if os.path.exists(CLOSED_TRADE_FILE):
-            with open(CLOSED_TRADE_FILE, 'r') as f:
-                closed_list = json.load(f)
-        closed_list.append(closed)
-        with open(CLOSED_TRADE_FILE, 'w') as f:
-            json.dump(closed_list, f, default=str)
-        logging.info(f"Closed trade saved | PnL: ${closed.get('pnl_usdt', 0):.2f}")
-    except Exception as e:
-        logging.error(f"Save closed trade error: {e}")
-
-# === TELEGRAM ===
-async def send_telegram(msg):
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(url, data={'chat_id': CHAT_ID, 'text': msg, 'parse_mode': 'Markdown'}, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                r = await resp.json()
-                return r.get('result', {}).get('message_id')
-    except Exception as e:
-        logging.error(f"Telegram send error: {e}")
-        return None
-
-async def edit_telegram_message(mid, new_text):
-    if not mid: return
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText"
-    try:
-        async with aiohttp.ClientSession() as session:
-            await session.post(url, data={'chat_id': CHAT_ID, 'message_id': mid, 'text': new_text, 'parse_mode': 'Markdown'}, timeout=aiohttp.ClientTimeout(total=10))
-    except Exception as e:
-        logging.error(f"Telegram edit error: {e}")
-
-# === EXCHANGE ===
-async def initialize_exchange():
-    ex = ccxt.binance({
-        'apiKey': API_KEY,
-        'secret': API_SECRET,
-        'options': {'defaultType': 'future', 'marginMode': 'isolated'},
-        'enableRateLimit': True,
-    })
-    await ex.load_markets()
-    logging.info("Connected to Binance Futures")
-    return ex
 
 exchange = None
 sent_signals = {}
 open_trades = {}
-prepared_symbols = set()  # symbols where margin mode already set this run
-symbol_leverage = {}      # symbol -> last leverage value actually set on the exchange
-
+prepared_symbols = set()
+symbol_leverage = {}
 eth_trend = "SIDEWAYS"
-eth_phase = "INDECISION"
 eth_last_candle = None
-
-eth_ema9 = 0.0
-eth_ema21 = 0.0
-eth_ema_gap = 0.0
-
-# Rolling history of ETH FILTER snapshots: [{'time': candle_open_ms, 'ema9': float, 'ema21': float}, ...]
-# One entry per actual ETH FILTER message sent (i.e. per new 1h candle), oldest first.
 eth_history = []
 
-# ===========================
-# ETH MARKET PHASE ANALYSIS
-# ===========================
+# === FILES ===
+def read_json(path, default):
+    try:
+        if os.path.exists(path):
+            with open(path) as f:
+                return json.load(f)
+    except Exception as e:
+        logging.error(f"Load {path} error: {e}")
+    return default
 
-eth_market_phases = []
-eth_phase_text = ""
+def write_json(path, data):
+    try:
+        with open(path, 'w') as f:
+            json.dump(data, f, default=str)
+    except Exception as e:
+        logging.error(f"Save {path} error: {e}")
+
+def save_trades():
+    write_json(TRADE_FILE, open_trades)
+
+def save_closed_trade(closed):
+    try:
+        data = []
+        if os.path.exists(CLOSED_TRADE_FILE):
+            with open(CLOSED_TRADE_FILE) as f:
+                data = json.load(f)
+        write_json(CLOSED_TRADE_FILE, data + [closed])
+    except Exception as e:
+        logging.error(f"Save closed trade error: {e}")
+
+# === TELEGRAM ===
+async def telegram_call(method, data):
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+    data = {'chat_id': CHAT_ID, 'parse_mode': 'Markdown', **data}
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, data=data, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                return (await resp.json()).get('result')
+    except Exception as e:
+        logging.error(f"Telegram {method} error: {e}")
+
+async def send_telegram(msg):
+    result = await telegram_call('sendMessage', {'text': msg})
+    return result.get('message_id') if result else None
+
+async def edit_telegram_message(mid, text):
+    if mid:
+        await telegram_call('editMessageText', {'message_id': mid, 'text': text})
 
 # === HELPERS ===
 def format_duration(seconds):
     if seconds < 60: return f"{int(seconds)}s"
-    minutes = int(seconds // 60)
-    secs = int(seconds % 60)
+    minutes, secs = int(seconds // 60), int(seconds % 60)
     if minutes < 60: return f"{minutes}m {secs}s"
-    hours = minutes // 60
-    minutes = minutes % 60
-    return f"{hours}h {minutes}m"
+    return f"{minutes // 60}h {minutes % 60}m"
 
-def is_bullish(c): return c[4] > c[1]
-def is_bearish(c): return c[4] < c[1]
 def body_pct(c): return abs(c[4] - c[1]) / c[1] * 100 if c[1] != 0 else 0
 
-def lower_wick_pct(c):
-    o, h, l, cc = c[1], c[2], c[3], c[4]
-    body = abs(cc - o)
-    if body == 0: return 0
-    lower = min(o, cc) - l
-    return (lower / body) * 100
+def wick_pcts(c):
+    o, h, l, cl = c[1:5]
+    body = abs(cl - o)
+    if body == 0: return 0, 0
+    return (h - max(o, cl)) / body * 100, (min(o, cl) - l) / body * 100
 
-def upper_wick_pct(c):
-    o, h, l, cc = c[1], c[2], c[3], c[4]
-    body = abs(cc - o)
-    if body == 0: return 0
-    upper = h - max(o, cc)
-    return (upper / body) * 100
-
-def get_wick_signal(candle):
-    if body_pct(candle) < 0.5:
-        return None, None, False
-
-    upper = upper_wick_pct(candle)
-    lower = lower_wick_pct(candle)
-    is_green = is_bullish(candle)
-
-    # GREEN CANDLE
-    if is_green:
-
-        if (
-            upper > 50
-            or lower > 30
-            or (upper > 30 and lower > 30)
-        ):
-            return (
-                'sell',
-                f"Green Candle | Upper:{upper:.1f}% Lower:{lower:.1f}% → SELL",
-                True
-            )
-
-        return (
-            'buy',
-            f"Green Candle | Upper:{upper:.1f}% Lower:{lower:.1f}% → BUY",
-            False
-        )
-
-    # RED CANDLE
-    else:
-
-        if lower > 30 or (upper > 30 and lower > 30):
-            return None, None, False
-
-        return (
-            'sell',
-            f"Red Candle | Upper:{upper:.1f}% Lower:{lower:.1f}% → SELL",
-            False
-        )
 def round_price(symbol, price):
     try:
-        m = exchange.market(symbol)
-        tick = float(m['info']['filters'][0]['tickSize'])
-        prec = int(round(-math.log10(tick)))
-        return round(price, prec)
-    except:
+        tick = float(exchange.market(symbol)['info']['filters'][0]['tickSize'])
+        return round(price, int(round(-math.log10(tick))))
+    except Exception:
         return price
 
 def round_amount(symbol, amt):
     try:
         return float(exchange.amount_to_precision(symbol, amt))
-    except:
+    except Exception:
         return amt
 
-
-# ===========================
-# EMA CALCULATION
-# ===========================
-
 def calculate_ema(prices, period):
-
-    multiplier = 2 / (period + 1)
-
+    k = 2 / (period + 1)
     ema = sum(prices[:period]) / period
-
-    for price in prices[period:]:
-        ema = ((price - ema) * multiplier) + ema
-
+    for p in prices[period:]:
+        ema = (p - ema) * k + ema
     return ema
 
-
-# ===========================
-# MARKET PHASE NAME
-# ===========================
-
+# === ETH PHASE ===
 def phase_name(direction, ema9_dir, ema21_dir, gap_dir):
-
-    # ==========================
-    # BULLISH
-    # ==========================
     if direction == "BULLISH":
-
         if ema9_dir == "UP" and ema21_dir == "UP":
-
-            if gap_dir == "UP":
-                return "🟢 Bullish Momentum Building"
-
-            return "🟡 Bullish Momentum Fading"
-
-        if ema9_dir == "UP" and ema21_dir == "DOWN":
-            return "🟢 Bullish Recovery"
-
-        if ema9_dir == "DOWN" and ema21_dir == "UP":
-            return "🟠 Bullish Pullback"
-
-        return "🟡 Bullish Indecision"
-
-    # ==========================
-    # BEARISH
-    # ==========================
-    elif direction == "BEARISH":
-
+            return "🟢 Bullish Momentum Building" if gap_dir == "UP" else "🟡 Bullish Momentum Fading"
+        return {("UP", "DOWN"): "🟢 Bullish Recovery", ("DOWN", "UP"): "🟠 Bullish Pullback"}.get((ema9_dir, ema21_dir), "🟡 Bullish Indecision")
+    if direction == "BEARISH":
         if ema9_dir == "DOWN" and ema21_dir == "DOWN":
+            return "🔴 Bearish Momentum Building" if gap_dir == "UP" else "🟠 Bearish Momentum Fading"
+        return {("DOWN", "UP"): "🔴 Bearish Recovery", ("UP", "DOWN"): "🟡 Bearish Pullback"}.get((ema9_dir, ema21_dir), "🟠 Bearish Indecision")
+    if gap_dir == "UP":
+        return "⚪ Sideways (Bullish Bias)" if ema9_dir == "UP" else "⚪ Sideways (Bearish Bias)"
+    return "🟣 Market Compression"
 
-            if gap_dir == "UP":
-                return "🔴 Bearish Momentum Building"
+NEXT_PHASE = {
+    "🔴 Bearish Momentum Building": ("🟠 Bearish Momentum Fading", "High"),
+    "🟠 Bearish Momentum Fading": ("⚪ Sideways (Bullish Bias)", "Medium"),
+    "🔴 Bearish Recovery": ("🟠 Bearish Momentum Fading", "Medium"),
+    "🟡 Bearish Pullback": ("🔴 Bearish Momentum Building", "Medium"),
+    "🟠 Bearish Indecision": ("⚪ Sideways (Bearish Bias)", "Low"),
+    "⚪ Sideways (Bullish Bias)": ("🟢 Bullish Momentum Building", "High"),
+    "⚪ Sideways (Bearish Bias)": ("🔴 Bearish Momentum Building", "High"),
+    "🟣 Market Compression": ("⚡ Strong Breakout Expected", "Medium"),
+    "🟢 Bullish Recovery": ("🟢 Bullish Momentum Building", "High"),
+    "🟢 Bullish Momentum Building": ("🚀 Bullish Breakout", "High"),
+    "🟡 Bullish Momentum Fading": ("⚪ Sideways", "Medium"),
+    "🟠 Bullish Pullback": ("🟢 Bullish Momentum Building", "Medium"),
+    "🟡 Bullish Indecision": ("⚪ Sideways (Bullish Bias)", "Low"),
+}
 
-            return "🟠 Bearish Momentum Fading"
+async def update_eth_trend():
+    global eth_trend, eth_last_candle
+    try:
+        candles = (await exchange.fetch_ohlcv("ETH/USDT:USDT", "1h", limit=50))[:-1]
+        if candles[-1][0] == eth_last_candle:
+            return
+        eth_last_candle = candles[-1][0]
+        closes = [c[4] for c in candles]
 
-        if ema9_dir == "DOWN" and ema21_dir == "UP":
-            return "🔴 Bearish Recovery"
+        phases = []   # [start, end, phase]
+        for i in range(21, len(closes)):
+            now, prev = closes[:i + 1], closes[:i]
+            e9, e21 = calculate_ema(now, 9), calculate_ema(now, 21)
+            p9, p21 = calculate_ema(prev, 9), calculate_ema(prev, 21)
+            gap = abs(e9 - e21)
+            direction = "SIDEWAYS"
+            if gap / e21 * 100 >= 0.30 and e9 != e21:
+                direction = "BULLISH" if e9 > e21 else "BEARISH"
+            phase = phase_name(direction, "UP" if e9 > p9 else "DOWN", "UP" if e21 > p21 else "DOWN",
+                               "UP" if gap > abs(p9 - p21) else "DOWN")
+            t = candles[i][0]
+            if phases and phases[-1][2] == phase:
+                phases[-1][1] = t
+                continue
+            if phases:
+                phases[-1][1] = t
+            phases.append([t, t, phase])
+        phases[-1][1] = candles[-1][0]
+        latest = phases[-1][2]
 
-        if ema9_dir == "UP" and ema21_dir == "DOWN":
-            return "🟡 Bearish Pullback"
+        ema9, ema21 = calculate_ema(closes, 9), calculate_ema(closes, 21)
+        eth_history[:] = [h for h in eth_history if h['time'] != candles[-1][0]]
+        eth_history.append({'time': candles[-1][0], 'ema9': ema9, 'ema21': ema21})
+        del eth_history[:-ETH_HISTORY_MAX]
+        write_json(ETH_HISTORY_FILE, eth_history)
 
-        return "🟠 Bearish Indecision"
+        eth_trend = "BULLISH" if "Bullish" in latest else "BEARISH" if "Bearish" in latest else "SIDEWAYS"
+        next_phase, confidence = NEXT_PHASE.get(latest, ("Unknown", "Low"))
 
-    # ==========================
-    # SIDEWAYS
-    # ==========================
+        text = (f"📊 ETH FILTER\nTrend: {eth_trend}\nEMA9: {ema9:.2f}\nEMA21: {ema21:.2f}\n"
+                f"EMA Gap: {abs(ema9 - ema21) / ema21 * 100:.2f}%\n\n")
+        text += "📊 ETH MARKET PHASE (Last Hours)\n\n"
+        for start, end, phase in phases[-4:]:
+            s, e = (datetime.fromtimestamp(x / 1000, IST).strftime("%H:%M") for x in (start, end))
+            text += f"{s} → {e}\n{phase}\n\n"
+        text += f"➡️ Next Expected Phase\n{next_phase}\nConfidence: {confidence}"
+        await send_telegram(text)
+    except Exception as e:
+        logging.error(f"ETH trend error: {e}")
+
+async def eth_filter_loop():
+    while True:
+        await update_eth_trend()
+        await asyncio.sleep(60)
+
+def eth_ema_sync_ok(signal_time):
+    last3 = [h for h in eth_history if h['time'] < signal_time][-3:]
+    if len(last3) < 3:
+        return True
+    return not any((b['ema9'] - a['ema9']) * (b['ema21'] - a['ema21']) < 0
+                   for a, b in zip(last3, last3[1:]))
+
+def group_rule(signal_time, trend, rising, day):
+    """Returns (group number, side, marked risky) or None if the signal is not in the list."""
+    last3 = [h for h in eth_history if h['time'] < signal_time][-3:]
+    if len(last3) < 3:
+        return None
+    def moves(values):   # compared at 2 decimals, as shown in the ETH FILTER message
+        v = [round(x, 2) for x in values]
+        return ''.join('↑' if b > a else '↓' if b < a else '→' for a, b in zip(v, v[1:]))
+    ema9 = moves([h['ema9'] for h in last3])
+    if ema9 != moves([h['ema21'] for h in last3]):
+        return None
+    gap = moves([abs(h['ema9'] - h['ema21']) / h['ema21'] * 100 for h in last3])
+    pattern, sign = 'R' if rising else 'F', '-' if day < 0 else '+'
+    for n, (ema, g, rules) in GROUPS.items():
+        if (ema, g) != (ema9, gap):
+            continue
+        for rule in rules.split(', '):
+            t, ps, action = rule.split()
+            if trend in TRENDS[t] and ps[0] == pattern and ps[1] in (sign, '*'):
+                return n, 'buy' if action[0] == 'B' else 'sell', action.endswith('!')
+
+# === PATTERN ===
+def detect_pattern(candles):
+    """Returns (pattern name, big candle) or (None, None). Cheapest checks first."""
+    big, s1, s0 = candles[-4], candles[-3], candles[-2]
+    if not MIN_BIG_BODY_PCT <= body_pct(big) <= MAX_BIG_BODY_PCT:
+        return None, None
+    green = big[4] > big[1]
+    for c in (s1, s0):
+        opposite = c[4] < c[1] if green else c[4] > c[1]
+        if not (opposite and body_pct(c) < MAX_SMALL_BODY_PCT and wick_pcts(c)[1] >= MIN_LOWER_WICK_PCT):
+            return None, None
+    if not all(big[5] > candles[i][5] for i in (-5, -6, -7, -8)):
+        return None, None
+    return ('Rising Three' if green else 'Falling Three'), big
+
+# === TRADE PLAN ===
+def compute_trade_plan(symbol, scheme, tr, ref):
+    """tr holds side and the big candle prices. Returns (tp, dca1_level, dca2_level, sl_reference)."""
+    s = SCHEMES[scheme]
+    sign = 1 if tr['side'] == 'buy' else -1
+    levels = []
+    for _, (base, x), _ in s['dca']:
+        price = ref if base == 'entry' else levels[-1] if base == 'prev' else tr[f'big_{base}']
+        levels.append(round_price(symbol, price * (1 - sign * x)))
+    sl_ref = tr['big_open'] if scheme == 'bullish_long' else ref
+    return (round_price(symbol, tp_price(tr, s['tp'], ref)), levels[0],
+            levels[1] if len(levels) > 1 else None, round_price(symbol, sl_ref))
+
+def compute_projected_tps(sym, tr):
+    s = cfg(tr)
+    stage = tr.get('dca_stage', 0)
+    result = {'initial': tr.get('tp_initial', tr.get('tp'))}
+    amount = tr['entries'][0]['amount']
+    value = tr['entries'][0]['price'] * amount
+    for n, (margin, _, spec) in enumerate(s['dca'], 1):
+        level = tr.get(f'dca{n}_level')
+        if not level:
+            break
+        if stage >= n:
+            filled = [e for e in tr['entries'] if e['stage'] <= n]
+            amount = sum(e['amount'] for e in filled)
+            value = sum(e['price'] * e['amount'] for e in filled)
+        else:
+            add = round_amount(sym, margin * s['lev'] / level)
+            amount, value = amount + add, value + level * add
+        if amount > 0:
+            result[f'after_dca{n}'] = round_price(sym, tp_price(tr, spec, value / amount))
+            result[f'dca{n}_filled'] = stage >= n
+    return result
+
+def tp_path(start, projected, filled_mark=True):
+    chain = f"{start:.6f} → {projected['initial']:.6f}"
+    for n in (1, 2):
+        if f'after_dca{n}' in projected:
+            tick = " ✓" if filled_mark and projected.get(f'dca{n}_filled') else ""
+            chain += f" → {projected[f'after_dca{n}']:.6f} (DCA{n}{tick})"
+    return chain
+
+def build_trade_message(tr, sym, is_final=False, hit_type=None, exit_price=None, pnl_usdt=None, pnl_pct=None):
+    is_long = tr['side'] == 'buy'
+    avg = tr['avg_entry']
+    divider = "━━━━━━━━━━━━━━━"
+    lines = [divider]
+    if is_final and hit_type:
+        lines.append(f"{'✅' if hit_type == 'TP' else '❌'} {hit_type} HIT — {'LONG' if is_long else 'SHORT'} {sym}")
     else:
+        if tr.get('is_double_sure'): lines.append("🎯 DOUBLE SURE BET")
+        if tr.get('is_double_sure_dump'): lines.append("🌊 HUGE DUMP INCOMING")
+        if tr.get('is_double_sure_pump'): lines.append("🚀 HUGE PUMP INCOMING")
+        if tr.get('is_risky'): lines.append("⚠️ CAUTION: RISKY")
+        if tr.get('is_danger'): lines.append("⚡ HIGH VOLATILITY")
+        elif tr.get('is_caution'): lines.append("🔸 SHARP MOVE")
+        lines.append(f"{'🟢 LONG' if is_long else '🔴 SHORT'} {sym}")
+    lines.append(divider)
+    lines.append(f"📥 Entry: `{tr['initial_price']:.6f}`  ⏱ {tr.get('timeframe', 'N/A')}")
+    lines.append(f"💰 Margin: ${sum(e['margin'] for e in tr['entries']):g}  ({tr.get('leverage', LEVERAGE)}x)")
+    lines.append("")
+    lines.append("Entries: " + " | ".join(
+        f"{'Initial' if e['stage'] == 0 else 'DCA' + str(e['stage'])}: {e['price']:.6f} (${e['margin']:g})"
+        for e in tr['entries']))
+    if len(tr['entries']) > 1:
+        lines.append(f"Avg: `{avg:.6f}`")
+    lines.append("")
+    if not is_final:
+        orders = [f"DCA{n}: `{tr[f'dca{n}_level']:.6f}`" for n in (1, 2)
+                  if tr.get(f'dca{n}_level') is not None and tr.get('dca_stage', 0) < n]
+        if orders:
+            lines += ["🧩 DCA Orders: " + " | ".join(orders), ""]
+    lines += ["🎯 TP Path", tp_path(tr['initial_price'], compute_projected_tps(sym, tr)), ""]
+    sl_pct = cfg(tr)['sl']
+    sl_ref = tr.get('sl_reference_price', avg)
+    sl_price = round_price(sym, sl_ref * (1 - sl_pct) if is_long else sl_ref * (1 + sl_pct))
+    lines += [f"🛡 SL: `{sl_price:.6f}` ({'-' if is_long else '+'}{sl_pct * 100:.1f}%)", ""]
+    lines.append(f"🕯 Wick: Upper {tr.get('upper_wick_pct', 0):.1f}% | Lower {tr.get('lower_wick_pct', 0):.1f}%")
+    lines.append(f"📊 Δ Candle: {tr.get('candle_change_pct', 0):.2f}%  |  Δ 24h: {tr.get('day_change_pct', 0):+.2f}%")
+    lines.append(f"🔍 {tr.get('pattern', 'Pattern')} ({'Strong Rejection' if tr.get('is_reversal') else 'Continuation'})")
+    if tr.get('signal_reason'):
+        lines.append(tr['signal_reason'])
+    if is_final and hit_type:
+        lines += ["", f"📤 Exit: `{exit_price:.6f}`", f"⏱ Duration: {format_duration(time.time() - tr['open_ts'])}", "",
+                  f"💵 PnL: {pnl_pct:+.2f}% (${pnl_usdt:+.2f}) {'🟢' if (pnl_usdt or 0) >= 0 else '🔴'}"]
+    return "\n".join(lines)
 
-        if ema9_dir == "UP" and gap_dir == "UP":
-            return "⚪ Sideways (Bullish Bias)"
+# === ORDERS ===
+async def cancel_order_safe(sym, order_id):
+    if order_id:
+        try:
+            await exchange.cancel_order(order_id, sym)
+        except Exception as e:
+            logging.warning(f"cancel_order {sym} {order_id}: {e}")
 
-        if ema9_dir == "DOWN" and gap_dir == "UP":
-            return "⚪ Sideways (Bearish Bias)"
+async def place_dca_limit_order(sym, side, capital, price, label, leverage, timeframe):
+    try:
+        amount = round_amount(sym, capital * leverage / price)
+        if amount <= 0:
+            return None
+        return await exchange.create_order(sym, 'limit', side, amount, price)
+    except ccxt.InsufficientFunds:
+        await send_telegram(
+            f"⚠️ *{label} LIMIT ORDER NOT PLACED (Insufficient Funds)*\n"
+            f"Symbol: {sym}\nTimeframe: {timeframe}\nPrice: {price:.6f}\nRequired Margin: ${capital}")
+    except Exception as e:
+        logging.error(f"Place {label} order failed {sym}: {e}")
 
-        if gap_dir == "DOWN":
-            return "🟣 Market Compression"
+async def place_tp_order(sym, side, amount, price, timeframe):
+    try:
+        amount = round_amount(sym, amount)
+        if amount <= 0:
+            return None
+        return await exchange.create_order(sym, 'limit', side, amount, price, {'reduceOnly': True})
+    except ccxt.InsufficientFunds:
+        await send_telegram(f"⚠️ *TP ORDER NOT PLACED (Insufficient Funds)*\nSymbol: {sym}\nTimeframe: {timeframe}\nPrice: {price:.6f}")
+    except Exception as e:
+        logging.error(f"Place TP order failed {sym}: {e}")
 
-        return "⚪ Transition / Indecision"
+def sl_price(sym, tr):
+    pct = cfg(tr)['sl']
+    ref = tr.get('sl_reference_price', tr['avg_entry'])
+    return round_price(sym, ref * (1 - pct) if tr['side'] == 'buy' else ref * (1 + pct))
 
-# ===========================
-# NEXT PHASE PREDICTION
-# ===========================
+async def place_sl_order(sym, tr):
+    """STOP_MARKET held by Binance; closePosition covers DCA fills too."""
+    try:
+        r = await exchange.fapiPrivatePostAlgoOrder({
+            'algoType': 'CONDITIONAL', 'symbol': exchange.market(sym)['id'],
+            'side': 'SELL' if tr['side'] == 'buy' else 'BUY', 'type': 'STOP_MARKET',
+            'triggerPrice': exchange.price_to_precision(sym, sl_price(sym, tr)), 'closePosition': 'true'})
+        return r['algoId']
+    except Exception as e:
+        logging.error(f"Place SL order failed {sym}: {e}")
+        await send_telegram(f"⚠️ *SL ORDER NOT PLACED*\nSymbol: {sym}\nSet the stop loss on Binance by hand.")
 
-def predict_next_phase(last_phase):
+async def stop_triggered(sym, tr):
+    """Fill price if Binance has already executed the stop, else None."""
+    if not tr.get('sl_order_id'):
+        return None
+    try:
+        r = await exchange.fapiPrivateGetAlgoOrder({'algoId': tr['sl_order_id']})
+    except Exception as e:
+        logging.error(f"Fetch SL order failed {sym}: {e}")
+        return None
+    if r.get('algoStatus') not in ('TRIGGERED', 'FINISHED'):
+        return None
+    return float(r.get('actualPrice') or 0) or sl_price(sym, tr)
 
-    # ==========================
-    # BEARISH
-    # ==========================
+async def cancel_sl_order(sym, tr):
+    if tr.get('sl_order_id'):
+        try:
+            await exchange.fapiPrivateDeleteAlgoOrder({'algoId': tr['sl_order_id']})
+        except Exception as e:
+            logging.warning(f"cancel SL {sym}: {e}")
 
-    if last_phase == "🔴 Bearish Momentum Building":
-        return "🟠 Bearish Momentum Fading", "High"
+async def finalize_trade(sym, tr, hit_type, exit_price):
+    avg = tr['avg_entry']
+    sign = 1 if tr['side'] == 'buy' else -1
+    pnl_pct = sign * (exit_price - avg) / avg * 100
+    pnl_usdt = sum(e['margin'] for e in tr['entries']) * pnl_pct / 100 * tr.get('leverage', LEVERAGE)
+    await cancel_sl_order(sym, tr)
+    save_closed_trade({**tr, 'exit_price': exit_price, 'exit_ts': time.time(), 'hit_type': hit_type,
+                       'pnl_pct': pnl_pct, 'pnl_usdt': pnl_usdt, 'closed_at': datetime.now(IST).isoformat()})
+    await edit_telegram_message(tr.get('msg_id_initial'), build_trade_message(
+        tr, sym, is_final=True, hit_type=hit_type, exit_price=exit_price, pnl_usdt=pnl_usdt, pnl_pct=pnl_pct))
+    del open_trades[sym]
+    save_trades()
+    logging.info(f"{hit_type} on {sym} @ {exit_price}")
 
-    elif last_phase == "🟠 Bearish Momentum Fading":
-        return "⚪ Sideways (Bullish Bias)", "Medium"
+async def handle_dca_filled(sym, tr, order, stage):
+    try:
+        price = round_price(sym, order.get('average') or order.get('price'))
+        s = cfg(tr)
+        margin, _, spec = s['dca'][stage - 1]
+        tr['entries'].append({'price': price, 'amount': order.get('filled') or order.get('amount'),
+                              'margin': margin, 'ts': time.time(), 'stage': stage})
+        total = sum(e['amount'] for e in tr['entries'])
+        avg = sum(e['price'] * e['amount'] for e in tr['entries']) / total
+        tr['avg_entry'] = avg
+        tr['dca_stage'] = max(tr['dca_stage'], stage)
+        tr[f'dca{stage}_order_id'] = None
 
-    elif last_phase == "🔴 Bearish Recovery":
-        return "🟠 Bearish Momentum Fading", "Medium"
+        is_long = tr['side'] == 'buy'
+        tr['tp'] = round_price(sym, tp_price(tr, spec, avg))
 
-    elif last_phase == "🟡 Bearish Pullback":
-        return "🔴 Bearish Momentum Building", "Medium"
+        await cancel_order_safe(sym, tr.get('tp_order_id'))
+        new = await place_tp_order(sym, 'sell' if is_long else 'buy', total, tr['tp'], tr.get('timeframe', 'N/A'))
+        tr['tp_order_id'] = new['id'] if new else None
+        save_trades()
+        await edit_telegram_message(tr.get('msg_id_initial'), build_trade_message(tr, sym))
+    except Exception as e:
+        logging.error(f"DCA{stage} fill handling failed {sym}: {e}")
 
-    elif last_phase == "🟠 Bearish Indecision":
-        return "⚪ Sideways (Bearish Bias)", "Low"
+async def check_trade_orders(sym):
+    async with trade_lock:
+        tr = open_trades.get(sym)
+        if not tr:
+            return
+        stopped = await stop_triggered(sym, tr)
+        if stopped:
+            for key in ('tp_order_id', 'dca1_order_id', 'dca2_order_id'):
+                await cancel_order_safe(sym, tr.get(key))
+            await finalize_trade(sym, tr, 'SL', round_price(sym, stopped))
+            return
+        for key, stage in (('tp_order_id', 0), ('dca1_order_id', 1), ('dca2_order_id', 2)):
+            order_id = tr.get(key)
+            if not order_id:
+                continue
+            try:
+                order = await exchange.fetch_order(order_id, sym)
+            except Exception as e:
+                logging.error(f"fetch_order failed {sym} {order_id}: {e}")
+                continue
+            if not order or order.get('status') != 'closed':
+                continue
+            if stage:
+                await handle_dca_filled(sym, tr, order, stage)
+                continue
+            try:
+                exit_price = round_price(sym, order.get('average') or order.get('price'))
+                await cancel_order_safe(sym, tr.get('dca1_order_id'))
+                await cancel_order_safe(sym, tr.get('dca2_order_id'))
+                await finalize_trade(sym, tr, 'TP', exit_price)
+            except Exception as e:
+                logging.error(f"TP fill handling failed {sym}: {e}")
+            return
 
-    # ==========================
-    # SIDEWAYS
-    # ==========================
+async def order_monitor_loop():
+    while True:
+        try:
+            for sym in list(open_trades):
+                await check_trade_orders(sym)
+        except Exception as e:
+            logging.error(f"Order monitor loop error: {e}")
+        await asyncio.sleep(ORDER_CHECK_INTERVAL)
 
-    elif last_phase == "⚪ Sideways (Bullish Bias)":
-        return "🟢 Bullish Momentum Building", "High"
+async def close_trade(sym, hit_type, price):
+    try:
+        tr = open_trades[sym]
+        for key in ('tp_order_id', 'dca1_order_id', 'dca2_order_id'):
+            await cancel_order_safe(sym, tr.get(key))
+        order = await exchange.create_market_order(
+            sym, 'sell' if tr['side'] == 'buy' else 'buy', sum(e['amount'] for e in tr['entries']),
+            {'reduceOnly': True})
+        await finalize_trade(sym, tr, hit_type, round_price(sym, order.get('average') or price))
+    except Exception as e:
+        logging.error(f"Close trade failed {sym}: {e}")
 
-    elif last_phase == "⚪ Sideways (Bearish Bias)":
-        return "🔴 Bearish Momentum Building", "High"
+async def apply_missed_dca(sym, tr, current):
+    """DCA order never placed but price reached its level: move TP to that stage's TP."""
+    is_long = tr['side'] == 'buy'
+    for n, (_, _, spec) in enumerate(cfg(tr)['dca'], 1):
+        level = tr.get(f'dca{n}_level')
+        if (not level or tr.get(f'dca{n}_order_id') or tr.get('dca_stage', 0) >= n
+                or tr.get('tp_stage', 0) >= n):
+            continue
+        if not (current <= level if is_long else current >= level):
+            continue
+        tr['tp_stage'] = n
+        tr['tp'] = round_price(sym, tp_price(tr, spec, tr['avg_entry']))
+        await cancel_order_safe(sym, tr.get('tp_order_id'))
+        new = await place_tp_order(sym, 'sell' if is_long else 'buy', sum(e['amount'] for e in tr['entries']),
+                                   tr['tp'], tr.get('timeframe', 'N/A'))
+        tr['tp_order_id'] = new['id'] if new else None
+        save_trades()
+        await send_telegram(f"⚠️ DCA{n} not placed on {sym}. TP moved to {tr['tp']:.6f}")
 
-    elif last_phase == "🟣 Market Compression":
-        return "⚡ Strong Breakout Expected", "Medium"
+async def sl_monitor_loop():
+    while True:
+        try:
+            async with trade_lock:
+                if open_trades:
+                    tickers = await exchange.fetch_tickers(list(open_trades))
+                    for sym, tr in list(open_trades.items()):
+                        t = tickers.get(sym, {})
+                        current = t.get('last') or t.get('close') or t.get('markPrice')
+                        if not current:
+                            continue
+                        is_long = tr['side'] == 'buy'
+                        sl_pct = cfg(tr)['sl']
+                        ref = tr.get('sl_reference_price', tr['avg_entry'])
+                        if (current <= ref * (1 - sl_pct)) if is_long else (current >= ref * (1 + sl_pct)):
+                            await close_trade(sym, "SL", current)
+                        else:
+                            await apply_missed_dca(sym, tr, current)
+            await asyncio.sleep(TP_CHECK_INTERVAL)
+        except Exception as e:
+            logging.error(f"SL monitor loop error: {e}")
+            await asyncio.sleep(1)
 
-    elif last_phase == "⚪ Transition / Indecision":
-        return "Waiting for Confirmation", "Low"
+# === SIGNAL ===
+async def fetch_day_change(symbol):
+    try:
+        return (await exchange.fetch_ticker(symbol)).get('percentage') or 0.0
+    except Exception as e:
+        logging.warning(f"fetch_ticker failed for {symbol}: {e}")
+        return 0.0
 
-    # ==========================
-    # BULLISH
-    # ==========================
-
-    elif last_phase == "🟢 Bullish Recovery":
-        return "🟢 Bullish Momentum Building", "High"
-
-    elif last_phase == "🟢 Bullish Momentum Building":
-        return "🚀 Bullish Breakout", "High"
-
-    elif last_phase == "🚀 Bullish Breakout":
-        return "🟢 Bullish Trend Continuation", "High"
-
-    elif last_phase == "🟡 Bullish Momentum Fading":
-        return "⚪ Sideways", "Medium"
-
-    elif last_phase == "🟠 Bullish Pullback":
-        return "🟢 Bullish Momentum Building", "Medium"
-
-    elif last_phase == "🟡 Bullish Indecision":
-        return "⚪ Sideways (Bullish Bias)", "Low"
-
-    return "Unknown", "Low"
-
-# === PATTERN DETECTION ===
-def detect_rising_three(candles):
-    if len(candles) < 9: return False, None
-    c2, c1, c0 = candles[-4], candles[-3], candles[-2]
-    prev_volumes = [candles[i][5] for i in [-5, -6, -7, -8]]
-    big_vol = c2[5]
-    vol_condition = all(big_vol > v for v in prev_volumes)
-
-    big_green = (is_bullish(c2) and body_pct(c2) >= MIN_BIG_BODY_PCT and vol_condition)
-    small_red_1 = is_bearish(c1) and body_pct(c1) < MAX_SMALL_BODY_PCT and lower_wick_pct(c1) >= MIN_LOWER_WICK_PCT
-    small_red_0 = is_bearish(c0) and body_pct(c0) < MAX_SMALL_BODY_PCT and lower_wick_pct(c0) >= MIN_LOWER_WICK_PCT
-    return big_green and small_red_1 and small_red_0, c2
-
-def detect_falling_three(candles):
-    if len(candles) < 9: return False, None
-    c2, c1, c0 = candles[-4], candles[-3], candles[-2]
-    prev_volumes = [candles[i][5] for i in [-5, -6, -7, -8]]
-    big_vol = c2[5]
-    vol_condition = all(big_vol > v for v in prev_volumes)
-
-    big_red = (is_bearish(c2) and body_pct(c2) >= MIN_BIG_BODY_PCT and vol_condition)
-    small_green_1 = is_bullish(c1) and body_pct(c1) < MAX_SMALL_BODY_PCT and lower_wick_pct(c1) >= MIN_LOWER_WICK_PCT
-    small_green_0 = is_bullish(c0) and body_pct(c0) < MAX_SMALL_BODY_PCT and lower_wick_pct(c0) >= MIN_LOWER_WICK_PCT
-    return big_red and small_green_1 and small_green_0, c2
-
-def get_symbols(markets):
-    return [s for s in markets if 'USDT' in s and markets[s].get('swap') and markets[s].get('active', True)]
-
-async def prepare_symbol(symbol, leverage=LEVERAGE):
+async def prepare_symbol(symbol, leverage):
     try:
         if symbol not in prepared_symbols:
             await exchange.set_margin_mode('isolated', symbol)
@@ -514,1344 +649,185 @@ async def prepare_symbol(symbol, leverage=LEVERAGE):
     except Exception as e:
         logging.warning(f"Prepare {symbol} failed: {e}")
 
-def leverage_for_scheme(scheme):
-    return DS_DUMP_LEVERAGE if scheme == 'double_sure_dump' else LEVERAGE
-
-def get_avg_entry_and_total(tr):
-    total_pos = sum(e['amount'] for e in tr['entries'])
-    weighted = sum(e['price'] * e['amount'] for e in tr['entries'])
-    return (weighted / total_pos) if total_pos > 0 else 0.0, total_pos
-
-# ===========================
-# ETH EMA SYNC FILTER
-# ===========================
-# Looks backward only, at the last 3 ETH FILTER messages sent strictly
-# before a given signal (ignores everything else in between - other
-# signals, TP/SL hits, warnings, restarts, summaries). EMA Gap is ignored;
-# only EMA9 vs EMA21 direction matters, checked per consecutive transition:
-#   - both UP           -> pass
-#   - both DOWN         -> pass
-#   - both reverse together (e.g. UP/UP then DOWN/DOWN) -> pass
-#   - move opposite in ANY transition -> reject
-def _ema_direction(prev_val, curr_val):
-    if curr_val > prev_val:
-        return "UP"
-    elif curr_val < prev_val:
-        return "DOWN"
-    return "FLAT"
-
-def check_eth_ema_sync(signal_time):
-    """
-    Returns (passed, conflicts, snapshots_used).
-      passed         -> bool
-      conflicts      -> list of (transition_index, dir9, dir21) tuples that
-                         diverged (empty if passed, or if skipped)
-      snapshots_used -> the up-to-3 ETH history snapshots actually used
-                         (empty list if skipped for insufficient history)
-
-    If fewer than 3 ETH FILTER snapshots exist before signal_time (e.g. bot
-    just started), the filter is skipped (treated as a pass) rather than
-    blocking every trade until enough history builds up.
-    """
-    past = [h for h in eth_history if h['time'] < signal_time]
-    if len(past) < 3:
-        return True, [], []
-
-    last3 = past[-3:]
-    conflicts = []
-    for i in range(len(last3) - 1):
-        prev, curr = last3[i], last3[i + 1]
-        dir9 = _ema_direction(prev['ema9'], curr['ema9'])
-        dir21 = _ema_direction(prev['ema21'], curr['ema21'])
-        opposite = (dir9 == "UP" and dir21 == "DOWN") or (dir9 == "DOWN" and dir21 == "UP")
-        if opposite:
-            conflicts.append((i, dir9, dir21))
-
-    return len(conflicts) == 0, conflicts, last3
-
-# === TREND-BASED TRADE PLAN ===
-def determine_scheme(eth_trend_now, is_long, is_reversal, is_double_sure, is_double_sure_dump=False, is_double_sure_flip_long=False, is_double_sure_flip_short=False):
-    """
-    Single source of truth for which capital/DCA/TP scheme a signal uses.
-    Used both to pick the initial entry margin (before the order is placed)
-    and inside compute_trade_plan (for DCA/TP levels).
-    """
-    if is_double_sure_dump:
-        return 'double_sure_dump'
-    if is_double_sure_flip_long:
-        return 'double_sure_flip_long'
-    if is_double_sure_flip_short:
-        return 'double_sure_flip_short'
-    if is_double_sure:
-        return 'double_sure'
-    if eth_trend_now == "BULLISH" and is_long and not is_reversal:
-        return 'bullish_long'
-    return 'sideways'
-
-def compute_trade_plan(symbol, eth_trend_now, side, is_reversal, big_open, ref_price, is_double_sure=False, is_double_sure_red=False, pattern=None, big_high=None, is_double_sure_dump=False, is_double_sure_flip_long=False, is_double_sure_flip_short=False):
-    """
-    Decides which DCA/TP scheme a trade uses, and computes the initial
-    levels for it.
-
-    ref_price = filled_price (order succeeded) or last known ticker/entry
-    price (InsufficientFunds fallback, order never filled).
-
-    Schemes:
-      - 'double_sure': the double-wick / big-candle override SHORT/BUY.
-        Color-dependent TP structure. For the RED-candle (BUY) case (always
-        a Falling Three), TP is the red big candle's OPEN price at every
-        stage (initial, after DCA1, after DCA2).
-      - 'double_sure_dump' / 'double_sure_flip_long': green-candle overrides
-        driven by 24h change.
-      - 'double_sure_flip_short': red-candle override (24h change > 0 and
-        ETH sideways/bearish) - the BUY is flipped to a SHORT.
-      - 'bullish_long': ETH-bullish trend, continuation LONG (Rising Three,
-        non-reversal, buy side) only.
-      - 'sideways': everything else that reaches this point.
-
-    Returns: (dca_scheme, tp, dca1_level, dca2_level_or_None, sl_reference_price)
-    All price values are rounded to the symbol's tick size.
-    """
-    is_long = side == 'buy'
-    dca_scheme = determine_scheme(eth_trend_now, is_long, is_reversal, is_double_sure, is_double_sure_dump, is_double_sure_flip_long, is_double_sure_flip_short)
-
-    if dca_scheme == 'double_sure_dump':
-        tp_pct = DS_DUMP_TP_PCT
-        dca1_level = ref_price * (1 + DS_DUMP_DCA1_TRIGGER_PCT)
-        dca2_level = ref_price * (1 + DS_DUMP_DCA2_TRIGGER_PCT)
-        sl_reference_price = ref_price
-    elif dca_scheme == 'double_sure_flip_long':
-        tp_pct = DS_FLIP_LONG_TP_PCT
-        dca1_level = big_open
-        dca2_level = None
-        sl_reference_price = ref_price
-    elif dca_scheme == 'double_sure_flip_short':
-        tp_pct = DS_FLIP_SHORT_TP_PCT
-        dca1_level = big_open
-        dca2_level = None
-        sl_reference_price = ref_price
-    elif dca_scheme == 'double_sure':
-
-        if is_double_sure_red:  # RED candle BUY
-            tp_pct = DOUBLE_SURE_RED_TP_INITIAL
-            dca1_level = ref_price * (1 - DOUBLE_SURE_RED_DCA1_TRIGGER_PCT)
-            dca2_level = ref_price * (1 - DOUBLE_SURE_RED_DCA2_TRIGGER_PCT)
-        else:  # GREEN candle SELL
-            tp_pct = DOUBLE_SURE_GREEN_TP_INITIAL
-            dca1_level = ref_price * (1 + DOUBLE_SURE_GREEN_DCA1_TRIGGER_PCT)
-            dca2_level = ref_price * (1 + DOUBLE_SURE_GREEN_DCA2_TRIGGER_PCT)
-
-        sl_reference_price = ref_price
-    elif dca_scheme == 'bullish_long':
-        tp_pct = BULLISH_TP_INITIAL_PCT
-        dca1_level = big_open * (1 + BULLISH_DCA1_TRIGGER_PCT)
-        dca2_level = None
-        sl_reference_price = big_open
-    else:
-        tp_pct = SIDEWAYS_TP_INITIAL_PCT
-        dca1_level = ref_price * (1 - SIDEWAYS_DCA1_TRIGGER_PCT) if is_long else ref_price * (1 + SIDEWAYS_DCA1_TRIGGER_PCT)
-        dca2_level = ref_price * (1 - SIDEWAYS_DCA2_TRIGGER_PCT) if is_long else ref_price * (1 + SIDEWAYS_DCA2_TRIGGER_PCT)
-        sl_reference_price = ref_price
-
-    # Double Sure BET, RED candle (BUY, Falling Three): TP is always the red
-    # big candle's OPEN price, at every stage. (A flipped-to-SHORT trade has
-    # is_double_sure_red = False, so it never takes this branch.)
-    if is_double_sure and is_double_sure_red and big_open is not None:
-        tp = big_open
-    else:
-        tp = ref_price * (1 + tp_pct) if is_long else ref_price * (1 - tp_pct)
-
-    tp = round_price(symbol, tp)
-    dca1_level = round_price(symbol, dca1_level)
-    dca2_level = round_price(symbol, dca2_level) if dca2_level is not None else None
-    sl_reference_price = round_price(symbol, sl_reference_price)
-
-    return dca_scheme, tp, dca1_level, dca2_level, sl_reference_price
-
-# === PROJECTED TP (before DCA legs actually fill) ===
-def compute_projected_tps(sym, tr):
-    """
-    Build the full TP chain: the original (immutable) initial TP, plus the
-    TP-after-DCA1 / TP-after-DCA2 levels — using REAL fill price/amount for
-    any DCA leg that has already filled, and a PROJECTION off the resting
-    dca1_level/dca2_level for any leg that hasn't filled yet. This works
-    identically for LONG and SHORT trades since it operates purely on
-    weighted averages and the is_long flag controls TP direction.
-
-    Returns a dict:
-      'initial'      -> original TP set at trade open (never mutated)
-      'after_dca1'   -> present if dca1_level exists
-      'dca1_filled'  -> True if DCA1 has actually filled
-      'after_dca2'   -> present if dca2_level exists (sideways/double_sure schemes only)
-      'dca2_filled'  -> True if DCA2 has actually filled
-    """
-    is_long = tr['side'] == 'buy'
-    scheme = tr.get('dca_scheme', 'sideways')
-    dca_stage = tr.get('dca_stage', 0)
-    is_double_sure_red = tr.get('is_double_sure_red', False)
-    leverage = leverage_for_scheme(scheme)
-
-    # Double Sure RED/BUY TP target = red big candle's open price.
-    # (falls back to big_high for trades opened before this change, so they
-    # keep working after a restart)
-    red_tp_target = tr.get('big_open', tr.get('big_high'))
-
-    # Original TP, fixed at trade creation — never touched by handle_dca_filled
-    result = {'initial': tr.get('tp_initial', tr['tp'])}
-
-    dca1_level = tr.get('dca1_level')
-    if not dca1_level:
-        return result
-
-    # --- Stage 1: DCA1 filled or projected ---
-    if dca_stage >= 1:
-        stage1_entries = [e for e in tr['entries'] if e['stage'] <= 1]
-        cum_amount = sum(e['amount'] for e in stage1_entries)
-        cum_weighted = sum(e['price'] * e['amount'] for e in stage1_entries)
-    else:
-        initial_price = tr['entries'][0]['price']
-        initial_amount = tr['entries'][0]['amount']
-
-        if scheme == 'double_sure_dump':
-            dca1_capital = DS_DUMP_DCA1_CAPITAL
-        elif scheme == 'double_sure_flip_long':
-            dca1_capital = DS_FLIP_LONG_DCA1_CAPITAL
-        elif scheme == 'double_sure_flip_short':
-            dca1_capital = DS_FLIP_SHORT_DCA1_CAPITAL
-        elif scheme == 'double_sure':
-            dca1_capital = DOUBLE_SURE_RED_DCA1_CAPITAL if is_double_sure_red else DOUBLE_SURE_GREEN_DCA1_CAPITAL
-        elif scheme == 'bullish_long':
-            dca1_capital = BULLISH_DCA1_CAPITAL
-        else:
-            dca1_capital = SIDEWAYS_DCA1_CAPITAL
-
-        dca1_amount = round_amount(sym, (dca1_capital * leverage) / dca1_level)
-        cum_amount = initial_amount + dca1_amount
-        cum_weighted = initial_price * initial_amount + dca1_level * dca1_amount
-
-    if cum_amount > 0:
-        avg1 = cum_weighted / cum_amount
-
-        if scheme == 'double_sure' and is_double_sure_red and red_tp_target is not None:
-            tp1 = red_tp_target
-        else:
-            if scheme == 'double_sure_dump':
-                tp_pct1 = DS_DUMP_TP_PCT
-            elif scheme == 'double_sure_flip_long':
-                tp_pct1 = DS_FLIP_LONG_TP_PCT
-            elif scheme == 'double_sure_flip_short':
-                tp_pct1 = DS_FLIP_SHORT_TP_PCT
-            elif scheme == 'double_sure':
-                tp_pct1 = DOUBLE_SURE_GREEN_TP_AFTER_DCA1
-            elif scheme == 'bullish_long':
-                tp_pct1 = BULLISH_TP_AFTER_DCA1_PCT
-            else:
-                tp_pct1 = SIDEWAYS_TP_AFTER_DCA1_PCT
-            tp1 = avg1 * (1 + tp_pct1) if is_long else avg1 * (1 - tp_pct1)
-
-        result['after_dca1'] = round_price(sym, tp1)
-        result['dca1_filled'] = dca_stage >= 1
-
-    # --- Stage 2: DCA2 filled or projected (sideways / double_sure schemes only) ---
-    dca2_level = tr.get('dca2_level')
-    if dca2_level and scheme != 'bullish_long':
-        if scheme == 'double_sure_dump':
-            dca2_capital = DS_DUMP_DCA2_CAPITAL
-            tp_pct2 = DS_DUMP_TP_PCT
-        elif scheme == 'double_sure':
-            dca2_capital = DOUBLE_SURE_RED_DCA2_CAPITAL if is_double_sure_red else DOUBLE_SURE_GREEN_DCA2_CAPITAL
-            tp_pct2 = DOUBLE_SURE_GREEN_TP_AFTER_DCA2  # unused when RED (red candle open override below)
-        else:
-            dca2_capital = SIDEWAYS_DCA2_CAPITAL
-            tp_pct2 = SIDEWAYS_TP_AFTER_DCA2_PCT
-
-        if dca_stage >= 2:
-            stage2_entries = [e for e in tr['entries'] if e['stage'] <= 2]
-            cum_amount2 = sum(e['amount'] for e in stage2_entries)
-            cum_weighted2 = sum(e['price'] * e['amount'] for e in stage2_entries)
-        else:
-            dca2_amount = round_amount(sym, (dca2_capital * leverage) / dca2_level)
-            cum_amount2 = cum_amount + dca2_amount
-            cum_weighted2 = cum_weighted + dca2_level * dca2_amount
-
-        if cum_amount2 > 0:
-            if scheme == 'double_sure' and is_double_sure_red and red_tp_target is not None:
-                tp2 = red_tp_target
-            else:
-                avg2 = cum_weighted2 / cum_amount2
-                tp2 = avg2 * (1 + tp_pct2) if is_long else avg2 * (1 - tp_pct2)
-            result['after_dca2'] = round_price(sym, tp2)
-            result['dca2_filled'] = dca_stage >= 2
-
-    return result
-
-# === BUILD TRADE MESSAGE ===
-def build_trade_message(tr, sym, current=None, is_final=False, hit_type=None, exit_price=None, pnl_usdt=None, pnl_pct=None):
-    """
-    Builds the full trade message. Used both for the live/open trade post
-    (and its edits on DCA fills) AND for the final TP/SL-hit edit — the two
-    share every section (entries, wick, TP path, SL, candle/day change,
-    pattern) so nothing is lost when a trade closes; only the header and a
-    trailing exit/PnL block differ.
-    """
-    is_long = tr['side'] == 'buy'
-    duration = format_duration(time.time() - tr['open_ts'])
-    avg = tr['avg_entry']
-    scheme = tr.get('dca_scheme', 'sideways')
-    divider = "━━━━━━━━━━━━━━━"
-
-    lines = [divider]
-
-    if is_final and hit_type:
-        icon = "✅" if hit_type == "TP" else "❌"
-        lines.append(f"{icon} {hit_type} HIT — {'LONG' if is_long else 'SHORT'} {sym}")
-    else:
-        if tr.get('is_double_sure'):
-            lines.append("🎯 DOUBLE SURE BET")
-        if tr.get('is_double_sure_dump'):
-            lines.append("🌊 HUGE DUMP INCOMING")
-        if tr.get('is_danger'):
-            lines.append("⚡ HIGH VOLATILITY")
-        elif tr.get('is_caution'):
-            lines.append("🔸 SHARP MOVE")
-        side_icon = "🟢 LONG" if is_long else "🔴 SHORT"
-        lines.append(f"{side_icon} {sym}")
-
-    lines.append(divider)
-
-    total_margin = sum(e['margin'] for e in tr['entries'])
-    lines.append(f"📥 Entry: `{tr['initial_price']:.6f}`  ⏱ {tr.get('timeframe', 'N/A')}")
-    lines.append(f"💰 Margin: ${total_margin:g}  ({tr.get('leverage', LEVERAGE)}x)")
-    lines.append("")
-
-    entries_str = [f"{'Initial' if e['stage']==0 else 'DCA'+str(e['stage'])}: {e['price']:.6f} (${e['margin']:g})" for e in tr['entries']]
-    lines.append("Entries: " + " | ".join(entries_str))
-    if len(tr['entries']) > 1:
-        lines.append(f"Avg: `{avg:.6f}`")
-    lines.append("")
-
-    # Resting DCA order prices only matter while the trade is still open —
-    # once it's closed (is_final) any unfilled legs have been cancelled.
-    if not is_final:
-        dca_stage = tr.get('dca_stage', 0)
-        dca_order_lines = []
-        if tr.get('dca1_level') is not None and dca_stage < 1:
-            dca_order_lines.append(f"DCA1: `{tr['dca1_level']:.6f}`")
-        if tr.get('dca2_level') is not None and dca_stage < 2:
-            dca_order_lines.append(f"DCA2: `{tr['dca2_level']:.6f}`")
-        if dca_order_lines:
-            lines.append("🧩 DCA Orders: " + " | ".join(dca_order_lines))
-            lines.append("")
-
-    projected = compute_projected_tps(sym, tr)
-    tp_chain = f"{tr['initial_price']:.6f} → {projected['initial']:.6f}"
-    if 'after_dca1' in projected:
-        tag = "DCA1 ✓" if projected.get('dca1_filled') else "DCA1"
-        tp_chain += f" → {projected['after_dca1']:.6f} ({tag})"
-    if 'after_dca2' in projected:
-        tag = "DCA2 ✓" if projected.get('dca2_filled') else "DCA2"
-        tp_chain += f" → {projected['after_dca2']:.6f} ({tag})"
-    lines.append("🎯 TP Path")
-    lines.append(tp_chain)
-    lines.append("")
-
-    if scheme == 'double_sure_dump':
-        sl_pct = DS_DUMP_SL_PCT
-    elif scheme == 'double_sure_flip_long':
-        sl_pct = DS_FLIP_LONG_SL_PCT
-    elif scheme == 'double_sure_flip_short':
-        sl_pct = DS_FLIP_SHORT_SL_PCT
-    elif scheme == 'bullish_long':
-        sl_pct = BULLISH_SL_PCT
-    elif scheme == 'double_sure':
-        sl_pct = DOUBLE_SURE_SL_PCT
-    else:
-        sl_pct = SIDEWAYS_SL_PCT
-    sl_ref = tr.get('sl_reference_price', avg)
-    sl_price = round_price(sym, sl_ref * (1 - sl_pct) if is_long else sl_ref * (1 + sl_pct))
-    sl_sign = "-" if is_long else "+"
-    lines.append(f"🛡 SL: `{sl_price:.6f}` ({sl_sign}{sl_pct*100:.1f}%)")
-    lines.append("")
-
-    lines.append(f"🕯 Wick: Upper {tr.get('upper_wick_pct', 0):.1f}% | Lower {tr.get('lower_wick_pct', 0):.1f}%")
-    lines.append(f"📊 Δ Candle: {tr.get('candle_change_pct', 0):.2f}%  |  Δ 24h: {tr.get('day_change_pct', 0):+.2f}%")
-
-    pattern_type = "Strong Rejection" if tr.get('is_reversal') else "Continuation"
-    lines.append(f"🔍 {tr.get('pattern', 'Pattern')} ({pattern_type})")
-    if tr.get('signal_reason'):
-        lines.append(tr['signal_reason'])
-
-    if is_final and hit_type:
-        lines.append("")
-        lines.append(f"📤 Exit: `{exit_price:.6f}`")
-        lines.append(f"⏱ Duration: {duration}")
-        lines.append("")
-        pnl_icon = "🟢" if (pnl_usdt or 0) >= 0 else "🔴"
-        lines.append(f"💵 PnL: {pnl_pct:+.2f}% (${pnl_usdt:+.2f}) {pnl_icon}")
-
-    return "\n".join(lines)
-
-# === SL MONITOR (TP/DCA1/DCA2 are resting limit orders, watched by order_monitor_loop) ===
-async def sl_monitor_loop():
-    while True:
-        try:
-            async with trade_lock:
-                if not open_trades:
-                    await asyncio.sleep(TP_CHECK_INTERVAL)
-                    continue
-
-                symbols = list(open_trades.keys())
-                tickers = await exchange.fetch_tickers(symbols)
-                prices = {sym: t.get('last') or t.get('close') or t.get('markPrice') for sym, t in tickers.items()}
-
-                for sym in list(open_trades.keys()):
-                    tr = open_trades[sym]
-                    current = prices.get(sym)
-                    if not current: continue
-
-                    is_long = tr['side'] == 'buy'
-                    avg_entry = tr['avg_entry']
-
-                    scheme = tr.get('dca_scheme', 'sideways')
-                    if scheme == 'double_sure_dump':
-                        sl_pct = DS_DUMP_SL_PCT
-                    elif scheme == 'double_sure_flip_long':
-                        sl_pct = DS_FLIP_LONG_SL_PCT
-                    elif scheme == 'double_sure_flip_short':
-                        sl_pct = DS_FLIP_SHORT_SL_PCT
-                    elif scheme == 'bullish_long':
-                        sl_pct = BULLISH_SL_PCT
-                    elif scheme == 'double_sure':
-                        sl_pct = DOUBLE_SURE_SL_PCT
-                    else:
-                        sl_pct = SIDEWAYS_SL_PCT
-                    sl_ref = tr.get('sl_reference_price', avg_entry)
-                    sl_price = sl_ref * (1 - sl_pct) if is_long else sl_ref * (1 + sl_pct)
-
-                    if (is_long and current <= sl_price) or (not is_long and current >= sl_price):
-                        await close_trade(sym, "SL", current)
-                        continue
-
-            await asyncio.sleep(TP_CHECK_INTERVAL)
-
-        except Exception as e:
-            logging.error(f"SL monitor loop error: {e}")
-            await asyncio.sleep(1)
-
-# === RESTING LIMIT ORDER HELPERS (DCA1 / DCA2 / TP) ===
-async def safe_fetch_order(sym, order_id):
-    try:
-        return await exchange.fetch_order(order_id, sym)
-    except Exception as e:
-        logging.error(f"fetch_order failed {sym} {order_id}: {e}")
-        return None
-
-async def cancel_order_safe(sym, order_id):
-    if not order_id:
-        return
-    try:
-        await exchange.cancel_order(order_id, sym)
-    except Exception as e:
-        # order may already be filled or cancelled - not fatal
-        logging.warning(f"cancel_order {sym} {order_id}: {e}")
-
-async def place_dca_limit_order(sym, side, capital, price, label, leverage=LEVERAGE, timeframe='N/A'):
-    try:
-        amount_raw = (capital * leverage) / price
-        amount = round_amount(sym, amount_raw)
-        if amount <= 0:
-            return None
-        return await exchange.create_order(sym, 'limit', side, amount, price)
-    except ccxt.InsufficientFunds:
-        await send_telegram(
-            f"⚠️ *{label} LIMIT ORDER NOT PLACED (Insufficient Funds)*\n"
-            f"Symbol: {sym}\nTimeframe: {timeframe}\nPrice: {price:.6f}\nRequired Margin: ${capital}"
-        )
-        logging.warning(f"Insufficient funds placing {label} for {sym}")
-        return None
-    except Exception as e:
-        logging.error(f"Place {label} order failed {sym}: {e}")
-        return None
-
-async def place_tp_order(sym, side, amount, price, timeframe='N/A'):
-    try:
-        amount = round_amount(sym, amount)
-        if amount <= 0:
-            return None
-        return await exchange.create_order(sym, 'limit', side, amount, price, {'reduceOnly': True})
-    except ccxt.InsufficientFunds:
-        await send_telegram(f"⚠️ *TP ORDER NOT PLACED (Insufficient Funds)*\nSymbol: {sym}\nTimeframe: {timeframe}\nPrice: {price:.6f}")
-        logging.warning(f"Insufficient funds placing TP for {sym}")
-        return None
-    except Exception as e:
-        logging.error(f"Place TP order failed {sym}: {e}")
-        return None
-
-async def handle_dca_filled(sym, tr, order, stage):
-    try:
-        filled_price = round_price(sym, order.get('average') or order.get('price'))
-        filled_amount = order.get('filled') or order.get('amount')
-        scheme = tr.get('dca_scheme', 'sideways')
-        is_double_sure_red = tr.get('is_double_sure_red', False)
-
-        if scheme == 'double_sure_dump':
-            capital = DS_DUMP_DCA1_CAPITAL if stage == 1 else DS_DUMP_DCA2_CAPITAL
-        elif scheme == 'double_sure_flip_long':
-            capital = DS_FLIP_LONG_DCA1_CAPITAL
-        elif scheme == 'double_sure_flip_short':
-            capital = DS_FLIP_SHORT_DCA1_CAPITAL
-        elif scheme == 'bullish_long':
-            capital = BULLISH_DCA1_CAPITAL
-        elif scheme == 'double_sure':
-            if is_double_sure_red:
-                capital = DOUBLE_SURE_RED_DCA1_CAPITAL if stage == 1 else DOUBLE_SURE_RED_DCA2_CAPITAL
-            else:
-                capital = DOUBLE_SURE_GREEN_DCA1_CAPITAL if stage == 1 else DOUBLE_SURE_GREEN_DCA2_CAPITAL
-        else:
-            capital = SIDEWAYS_DCA1_CAPITAL if stage == 1 else SIDEWAYS_DCA2_CAPITAL
-
-        tr['entries'].append({
-            'price': filled_price,
-            'amount': filled_amount,
-            'margin': capital,
-            'ts': time.time(),
-            'stage': stage
-        })
-
-        avg_entry, total_amount = get_avg_entry_and_total(tr)
-        tr['avg_entry'] = avg_entry
-        tr['dca_stage'] = max(tr['dca_stage'], stage)
-        tr[f'dca{stage}_order_id'] = None  # this leg is filled, nothing left to track
-
-        is_long = tr['side'] == 'buy'
-
-        if scheme == 'double_sure_dump':
-            tp_pct = DS_DUMP_TP_PCT
-        elif scheme == 'double_sure_flip_long':
-            tp_pct = DS_FLIP_LONG_TP_PCT
-        elif scheme == 'double_sure_flip_short':
-            tp_pct = DS_FLIP_SHORT_TP_PCT
-        elif scheme == 'bullish_long':
-            tp_pct = BULLISH_TP_AFTER_DCA1_PCT
-        elif scheme == 'double_sure':
-            if is_double_sure_red:
-                tp_pct = None  # unused - TP is fixed at the red candle's open, see below
-            else:
-                tp_pct = DOUBLE_SURE_GREEN_TP_AFTER_DCA1 if stage == 1 else DOUBLE_SURE_GREEN_TP_AFTER_DCA2
-        else:
-            tp_pct = SIDEWAYS_TP_AFTER_DCA1_PCT if stage == 1 else SIDEWAYS_TP_AFTER_DCA2_PCT
-
-        # Double Sure RED/BUY: TP = red big candle's open price (falls back
-        # to big_high only for trades opened before this change).
-        red_tp_target = tr.get('big_open', tr.get('big_high'))
-        if scheme == 'double_sure' and is_double_sure_red and red_tp_target is not None:
-            new_tp = round_price(sym, red_tp_target)
-        else:
-            new_tp = round_price(sym, avg_entry * (1 + tp_pct) if is_long else avg_entry * (1 - tp_pct))
-        tr['tp'] = new_tp
-
-        # replace the resting TP order to cover the new average / full size
-        await cancel_order_safe(sym, tr.get('tp_order_id'))
-        opposite_side = 'sell' if is_long else 'buy'
-        new_tp_order = await place_tp_order(sym, opposite_side, total_amount, new_tp, timeframe=tr.get('timeframe', 'N/A'))
-        tr['tp_order_id'] = new_tp_order['id'] if new_tp_order else None
-
-        save_trades()
-        logging.info(f"DCA{stage} filled on {sym} @ {filled_price} | new avg {avg_entry} | new TP {new_tp}")
-
-        msg_text = build_trade_message(tr, sym)
-        if tr.get('msg_id_initial'):
-            await edit_telegram_message(tr['msg_id_initial'], msg_text)
-
-    except Exception as e:
-        logging.error(f"DCA{stage} fill handling failed {sym}: {e}")
-
-async def handle_tp_filled(sym, tr, order):
-    try:
-        exit_price = round_price(sym, order.get('average') or order.get('price'))
-        side = tr['side']
-        avg_entry = tr['avg_entry']
-        pnl_pct = (exit_price - avg_entry) / avg_entry * 100 if side == 'buy' else (avg_entry - exit_price) / avg_entry * 100
-        total_margin = sum(e['margin'] for e in tr['entries'])
-        pnl_usdt = total_margin * (pnl_pct / 100) * tr.get('leverage', LEVERAGE)
-
-        # cancel any still-resting DCA orders so they don't open a stray position later
-        await cancel_order_safe(sym, tr.get('dca1_order_id'))
-        await cancel_order_safe(sym, tr.get('dca2_order_id'))
-
-        closed = {**tr, 'exit_price': exit_price, 'exit_ts': time.time(), 'hit_type': 'TP',
-                  'pnl_pct': pnl_pct, 'pnl_usdt': pnl_usdt, 'closed_at': get_ist_time().isoformat()}
-        save_closed_trade(closed)
-
-        msg_text = build_trade_message(tr, sym, is_final=True, hit_type='TP', exit_price=exit_price, pnl_usdt=pnl_usdt, pnl_pct=pnl_pct)
-        if tr.get('msg_id_initial'):
-            await edit_telegram_message(tr['msg_id_initial'], msg_text)
-
-        del open_trades[sym]
-        save_trades()
-        logging.info(f"TP filled on {sym} @ {exit_price}")
-
-    except Exception as e:
-        logging.error(f"TP fill handling failed {sym}: {e}")
-
-async def check_trade_orders(sym):
-    """Poll a single trade's resting TP/DCA1/DCA2 orders for fills."""
-    async with trade_lock:
-        tr = open_trades.get(sym)
-        if not tr:
-            return
-
-        tp_id = tr.get('tp_order_id')
-        if tp_id:
-            order = await safe_fetch_order(sym, tp_id)
-            if order and order.get('status') == 'closed':
-                await handle_tp_filled(sym, tr, order)
-                return  # trade is closed, nothing else to check
-
-        dca1_id = tr.get('dca1_order_id')
-        if dca1_id:
-            order = await safe_fetch_order(sym, dca1_id)
-            if order and order.get('status') == 'closed':
-                await handle_dca_filled(sym, tr, order, stage=1)
-
-        dca2_id = tr.get('dca2_order_id')
-        if dca2_id:
-            order = await safe_fetch_order(sym, dca2_id)
-            if order and order.get('status') == 'closed':
-                await handle_dca_filled(sym, tr, order, stage=2)
-
-async def order_monitor_loop():
-    """Watches resting DCA1/DCA2/TP limit orders and reacts to fills."""
-    while True:
-        try:
-            syms = list(open_trades.keys())
-            for sym in syms:
-                await check_trade_orders(sym)
-            await asyncio.sleep(ORDER_CHECK_INTERVAL)
-        except Exception as e:
-            logging.error(f"Order monitor loop error: {e}")
-            await asyncio.sleep(ORDER_CHECK_INTERVAL)
-
-async def close_trade(sym, hit_type, exit_price):
-    try:
-        tr = open_trades[sym]
-        side = tr['side']
-        close_side = 'sell' if side == 'buy' else 'buy'
-        total_amount = sum(e['amount'] for e in tr['entries'])
-
-        # cancel any resting TP/DCA orders first so nothing is left orphaned
-        await cancel_order_safe(sym, tr.get('tp_order_id'))
-        await cancel_order_safe(sym, tr.get('dca1_order_id'))
-        await cancel_order_safe(sym, tr.get('dca2_order_id'))
-
-        close_order = await exchange.create_market_order(sym, close_side, total_amount)
-        filled_exit = round_price(sym, close_order.get('average') or exit_price)
-
-        avg_entry = tr['avg_entry']
-        pnl_pct = (filled_exit - avg_entry) / avg_entry * 100 if side == 'buy' else (avg_entry - filled_exit) / avg_entry * 100
-        total_margin = sum(e['margin'] for e in tr['entries'])
-        pnl_usdt = total_margin * (pnl_pct / 100) * tr.get('leverage', LEVERAGE)
-
-        closed = {**tr, 'exit_price': filled_exit, 'exit_ts': time.time(), 'hit_type': hit_type,
-                  'pnl_pct': pnl_pct, 'pnl_usdt': pnl_usdt, 'closed_at': get_ist_time().isoformat()}
-
-        save_closed_trade(closed)
-
-        msg_text = build_trade_message(tr, sym, is_final=True, hit_type=hit_type, exit_price=filled_exit, pnl_usdt=pnl_usdt, pnl_pct=pnl_pct)
-        if tr.get('msg_id_initial'):
-            await edit_telegram_message(tr['msg_id_initial'], msg_text)
-
-        del open_trades[sym]
-        save_trades()
-
-    except Exception as e:
-        logging.error(f"Close trade failed {sym}: {e}")
-
-
-async def update_eth_trend():
-
-    global eth_trend
-    global eth_phase
-    global eth_last_candle
-    global eth_market_phases
-    global eth_phase_text
-    global eth_ema9
-    global eth_ema21
-    global eth_ema_gap
-    global eth_history
-
-    try:
-
-        candles = await exchange.fetch_ohlcv(
-            "ETH/USDT:USDT",
-            "1h",
-            limit=50
-        )
-
-        candles = candles[:-1]
-
-        if candles[-1][0] == eth_last_candle:
-            return
-
-        eth_last_candle = candles[-1][0]
-
-        closes = [c[4] for c in candles]
-
-        phase_history = []
-
-        for i in range(21, len(closes)):
-
-            price = closes[:i + 1]
-
-            ema9 = calculate_ema(price, 9)
-            ema21 = calculate_ema(price, 21)
-
-            ema9_prev = calculate_ema(price[:-1], 9)
-            ema21_prev = calculate_ema(price[:-1], 21)
-
-            gap = abs(ema9 - ema21)
-            gap_prev = abs(ema9_prev - ema21_prev)
-
-            ema9_dir = "UP" if ema9 > ema9_prev else "DOWN"
-            ema21_dir = "UP" if ema21 > ema21_prev else "DOWN"
-            gap_dir = "UP" if gap > gap_prev else "DOWN"
-
-            diff_pct = gap / ema21 * 100
-
-            if ema9 > ema21 and diff_pct >= 0.30:
-                direction = "BULLISH"
-
-            elif ema9 < ema21 and diff_pct >= 0.30:
-                direction = "BEARISH"
-
-            else:
-                direction = "SIDEWAYS"
-
-            phase = phase_name(
-                direction,
-                ema9_dir,
-                ema21_dir,
-                gap_dir
-            )
-
-            phase_history.append({
-                "time": candles[i][0],
-                "phase": phase
-            })
-
-        eth_market_phases = []
-
-        start_time = phase_history[0]["time"]
-        current_phase = phase_history[0]["phase"]
-
-        for p in phase_history[1:]:
-
-            if p["phase"] != current_phase:
-
-                eth_market_phases.append({
-                    "start": start_time,
-                    "end": p["time"],
-                    "phase": current_phase
-                })
-
-                start_time = p["time"]
-                current_phase = p["phase"]
-
-        eth_market_phases.append({
-            "start": start_time,
-            "end": phase_history[-1]["time"],
-            "phase": current_phase
-        })
-        latest = eth_market_phases[-1]["phase"]
-
-        # ==========================
-        # Save latest EMA values
-        # ==========================
-        eth_ema9 = calculate_ema(closes, 9)
-        eth_ema21 = calculate_ema(closes, 21)
-        eth_ema_gap = abs(eth_ema9 - eth_ema21) / eth_ema21 * 100
-
-        # Record this ETH FILTER snapshot for the EMA-sync signal filter.
-        # This only runs once per new 1h candle (see the early-return above),
-        # so it lines up 1:1 with an actual ETH FILTER message being sent.
-        eth_history.append({
-            'time': candles[-1][0],
-            'ema9': eth_ema9,
-            'ema21': eth_ema21,
-        })
-        if len(eth_history) > ETH_HISTORY_MAX:
-            del eth_history[:-ETH_HISTORY_MAX]
-        save_eth_history()
-
-        if latest == "🔴 Bearish Momentum Building":
-            eth_phase = "BEARISH_MOMENTUM"
-
-        elif latest == "🟠 Bearish Momentum Fading":
-            eth_phase = "BEARISH_FADING"
-
-        elif latest == "⚪ Sideways (Bullish Bias)":
-            eth_phase = "SIDEWAYS_BULLISH"
-
-        elif latest == "⚪ Sideways (Bearish Bias)":
-            eth_phase = "SIDEWAYS_BEARISH"
-
-        elif latest == "🟢 Bullish Momentum Building":
-            eth_phase = "BULLISH_MOMENTUM"
-
-        elif latest == "🟡 Bullish Momentum Fading":
-            eth_phase = "BULLISH_FADING"
-
-        elif latest == "⚪ Transition / Indecision":
-            eth_phase = "TRANSITION"
-
-        else:
-            eth_phase = "INDECISION"
-
-        if "Bullish" in latest:
-            eth_trend = "BULLISH"
-
-        elif "Bearish" in latest:
-            eth_trend = "BEARISH"
-
-        else:
-            eth_trend = "SIDEWAYS"
-
-        next_phase, confidence = predict_next_phase(latest)
-
-        text = (
-    f"📊 ETH FILTER\n"
-    f"Trend: {eth_trend}\n"
-    f"EMA9: {eth_ema9:.2f}\n"
-    f"EMA21: {eth_ema21:.2f}\n"
-    f"EMA Gap: {eth_ema_gap:.2f}%\n\n"
-)
-        text += "📊 ETH MARKET PHASE (Last Hours)\n\n"
-
-        for p in eth_market_phases[-4:]:
-            s = datetime.fromtimestamp(
-                p["start"] / 1000,
-                pytz.timezone("Asia/Kolkata")
-            ).strftime("%H:%M")
-
-            e = datetime.fromtimestamp(
-                p["end"] / 1000,
-                pytz.timezone("Asia/Kolkata")
-            ).strftime("%H:%M")
-
-            text += (
-                f"{s} → {e}\n"
-                f"{p['phase']}\n\n"
-            )
-
-        text += (
-            f"➡️ Next Expected Phase\n"
-            f"{next_phase}\n"
-            f"Confidence: {confidence}"
-        )
-
-        eth_phase_text = text
-
-        await send_telegram(text)
-
-    except Exception as e:
-        logging.error(f"ETH trend error: {e}")
-
-async def eth_filter_loop():
-    while True:
-        try:
-            await update_eth_trend()
-            await asyncio.sleep(60)
-        except Exception as e:
-            logging.error(f"ETH loop error: {e}")
-            await asyncio.sleep(60)
-
-# === PROCESS SYMBOL WITH INSUFFICIENT HANDLING ===
 async def process_symbol(symbol, timeframe):
-    side = None
-    is_reversal = False
-    pattern = None
-    big_open = None
-    big_high = None
-    entry_price = None
-    candle_change_pct = 0.0
-    day_change_pct = 0.0
-    is_danger = False
-    is_caution = False
-    is_double_sure = False
-    is_double_sure_red = False
-    is_double_sure_dump = False
-    is_double_sure_flip_long = False
-    is_double_sure_flip_short = False
-    day_change_fetched = False
-    trade_leverage = LEVERAGE
-    upper_w = 0.0
-    lower_w = 0.0
     try:
         candles = await exchange.fetch_ohlcv(symbol, timeframe, limit=CANDLE_LIMIT)
         if len(candles) < 9: return
-
         signal_time = candles[-2][0]
         key = (symbol, timeframe, 'pattern')
-
         async with trade_lock:
-            if len(open_trades) >= MAX_OPEN_TRADES: return
-            if sent_signals.get(key) == signal_time: return
-
+            if symbol in open_trades or len(open_trades) >= MAX_OPEN_TRADES or sent_signals.get(key) == signal_time: return
             sent_signals[key] = signal_time
 
-        is_rising, big_candle = detect_rising_three(candles)
-        is_falling, big_candle_f = detect_falling_three(candles)
+        pattern, big = detect_pattern(candles)
+        if not pattern: return
+        upper_w, lower_w = wick_pcts(big)
+        rising = pattern == 'Rising Three'
+        if not rising and lower_w > 30: return
+        is_ds = upper_w > DOUBLE_SURE_WICK_PCT and lower_w > DOUBLE_SURE_WICK_PCT
+        trend = eth_trend
+        # Without Double Sure only one trade exists: bullish continuation on 5m/15m
+        if not is_ds and not (rising and trend == "BULLISH" and timeframe in ('5m', '15m')
+                              and upper_w <= 50 and lower_w <= 30):
+            return
+        if not eth_ema_sync_ok(signal_time): return
 
-        if is_rising:
-            pattern = 'Rising Three'
-            side, signal_msg, is_reversal = get_wick_signal(big_candle)
-            big_open = big_candle[1]
-            big_high = big_candle[2]
-            candle_change_pct = body_pct(big_candle)
-            upper_w = upper_wick_pct(big_candle)
-            lower_w = lower_wick_pct(big_candle)
-        elif is_falling:
-            pattern = 'Falling Three'
-            side, signal_msg, is_reversal = get_wick_signal(big_candle_f)
-            big_open = big_candle_f[1]
-            big_high = big_candle_f[2]
-            candle_change_pct = body_pct(big_candle_f)
-            upper_w = upper_wick_pct(big_candle_f)
-            lower_w = lower_wick_pct(big_candle_f)
+        change = body_pct(big)
+        day = await fetch_day_change(symbol)
+        red = flip = dump = pump = risky = False
+        if not is_ds:
+            scheme, side = 'bullish_long', 'buy'
+            reason = f"Green Candle | Upper:{upper_w:.1f}% Lower:{lower_w:.1f}% → BUY"
         else:
-            return
+            scheme = 'double_sure'
+            side, red = ('sell', False) if rising else ('buy', True)
+            reason = (f"Double Sure Bet | Upper:{upper_w:.1f}% Lower:{lower_w:.1f}% Body:{change:.2f}% → "
+                      + ("SELL (Green Rejection)" if rising else "BUY (Red Rejection)"))
+            if rising and day > DS_DUMP_DAY_CHANGE_PCT:
+                scheme, dump = 'double_sure_dump', True
+                reason += f" | 🌊 Huge Dump Incoming (24h {day:+.1f}%)"
+            elif rising and day < 0:
+                if trend == "BEARISH":
+                    reason += f" | ETH Bearish → SELL only (24h {day:+.1f}%)"
+                else:
+                    scheme, side, flip = 'double_sure_flip_long', 'buy', True
+                    reason += f" | 🔄 Flipped to LONG (24h {day:+.1f}%)"
+            elif not rising and day < DS_PUMP_DAY_CHANGE_PCT:
+                scheme, red, pump = 'double_sure_pump', False, True
+                reason += f" | 🚀 Huge Pump Incoming (24h {day:+.1f}%)"
+            elif not rising and day > 0:
+                if trend == "BULLISH":
+                    reason += f" | ETH Bullish → BUY only (24h {day:+.1f}%)"
+                else:
+                    scheme, side, red, flip = 'double_sure_flip_short', 'sell', False, True
+                    reason += f" | 🔄 Flipped to SHORT (24h {day:+.1f}%)"
 
-        if not side:
-            return
+        # 29 groups decide every DS signal except dump, pump and bullish/sideways Rising with 24h below 0
+        if is_ds and not (dump or pump or (rising and day < 0 and trend != "BEARISH")):
+            rule = group_rule(signal_time, trend, rising, day)
+            if rule:
+                number, rule_side, marked = rule
+                risky = marked or rule_side != side
+                side = rule_side
+                if rising:
+                    scheme, red, flip = ('double_sure_flip_long', False, True) if side == 'buy' else ('double_sure', False, False)
+                else:
+                    scheme, red, flip = ('double_sure', True, False) if side == 'buy' else ('double_sure_flip_short', False, True)
+                reason = (f"Double Sure Bet | Upper:{upper_w:.1f}% Lower:{lower_w:.1f}% Body:{change:.2f}% "
+                          f"→ {side.upper()} (Group {number} rule | 24h {day:+.1f}%)")
 
-        # ==========================
-        # DOUBLE SURE BET (overrides trend filter + side)
-        # ==========================
-        # Either both wicks blow past DOUBLE_SURE_WICK_PCT of the body, or the
-        # big candle's own body is bigger than DOUBLE_SURE_BIG_CANDLE_PCT —
-        # side depends on candle color: RED → BUY, GREEN → SELL
-        is_double_sure = (
-            (upper_w > DOUBLE_SURE_WICK_PCT and lower_w > DOUBLE_SURE_WICK_PCT)
-            or abs(candle_change_pct) > DOUBLE_SURE_BIG_CANDLE_PCT
-        )
-        if is_double_sure:
-            # Detect which big candle we're looking at
-            big_candle_to_check = big_candle if is_rising else big_candle_f
+        plan_name = 'double_sure_red' if red else scheme
+        s = SCHEMES[plan_name]
+        lev, capital = s['lev'], s['cap']
+        entry = round_price(symbol, candles[-2][4])
+        base = {'side': side, 'dca_scheme': scheme, 'is_double_sure_red': red,
+                'big_open': big[1], 'big_high': big[2], 'big_low': big[3], 'big_close': big[4],
+                'dca_stage': 0}
+        amount = None
+        try:
+            await prepare_symbol(symbol, lev)
+            amount = round_amount(symbol, capital * lev / entry)
+            if amount <= 0: return
+            order = await exchange.create_market_order(symbol, side, amount)
+            price = round_price(symbol, order.get('average') or entry)
+            tp, dca1, dca2, sl_ref = compute_trade_plan(symbol, plan_name, base, price)
 
-            if is_bearish(big_candle_to_check):  # RED candle
-                side = 'buy'
-                is_double_sure_red = True
-                signal_msg = (
-                    f"Double Sure Bet | Upper:{upper_w:.1f}% Lower:{lower_w:.1f}% "
-                    f"Body:{candle_change_pct:.2f}% → BUY (Red Rejection)"
-                )
-            else:  # GREEN candle
-                side = 'sell'
-                is_double_sure_red = False
-                signal_msg = (
-                    f"Double Sure Bet | Upper:{upper_w:.1f}% Lower:{lower_w:.1f}% "
-                    f"Body:{candle_change_pct:.2f}% → SELL (Green Rejection)"
-                )
-            is_reversal = True
+            ids = {'dca1_order_id': None, 'dca2_order_id': None}
+            for n, level in enumerate((dca1, dca2), 1):
+                if level is not None:
+                    o = await place_dca_limit_order(symbol, side, s['dca'][n - 1][0], level, f'DCA{n}', lev, timeframe)
+                    ids[f'dca{n}_order_id'] = o['id'] if o else None
+            tp_order = await place_tp_order(symbol, 'sell' if side == 'buy' else 'buy', amount, tp, timeframe)
 
-            # ==========================
-            # 24h % change overrides (both candle colours)
-            # ==========================
-            # Fetch 24h change early and, depending on candle colour, override
-            # into a different scheme before anything else runs.
-            try:
-                ticker = await exchange.fetch_ticker(symbol)
-                day_change_pct = ticker.get('percentage') or 0.0
-            except Exception as e:
-                logging.warning(f"fetch_ticker failed for {symbol}: {e}")
-                day_change_pct = 0.0
-            day_change_fetched = True
+            tr = {**base, **ids,
+                  'initial_price': price, 'avg_entry': price,
+                  'entries': [{'price': price, 'amount': amount, 'margin': capital, 'ts': time.time(), 'stage': 0}],
+                  'tp': tp, 'tp_initial': tp, 'tp_order_id': tp_order['id'] if tp_order else None,
+                  'dca1_level': dca1, 'dca2_level': dca2, 'sl_reference_price': sl_ref,
+                  'msg_id_initial': None, 'open_ts': time.time(), 'timeframe': timeframe,
+                  'signal_reason': reason, 'pattern': pattern, 'is_reversal': is_ds,
+                  'is_double_sure': is_ds, 'is_risky': risky, 'is_double_sure_dump': dump, 'is_double_sure_pump': pump,
+                  'is_double_sure_flip_long': flip and side == 'buy',
+                  'is_double_sure_flip_short': flip and side == 'sell',
+                  'candle_change_pct': change, 'day_change_pct': day, 'leverage': lev,
+                  'upper_wick_pct': upper_w, 'lower_wick_pct': lower_w}
+            tr['sl_order_id'] = await place_sl_order(symbol, tr)
+            tr['msg_id_initial'] = await send_telegram(build_trade_message(tr, symbol))
+            async with trade_lock:
+                open_trades[symbol] = tr
+                save_trades()
+            logging.info(f"Opened {side.upper()} {symbol} | {timeframe} | {scheme}")
 
-            if not is_double_sure_red:
-                # GREEN/SELL (Rising Three): a plain SELL tends to get stopped out
-                if day_change_pct > DS_DUMP_DAY_CHANGE_PCT:
-                    is_double_sure_dump = True
-                    signal_msg += f" | 🌊 Huge Dump Incoming (24h {day_change_pct:+.1f}%)"
-                elif day_change_pct < 0:
-                    if eth_trend == "BEARISH":
-                        # ETH bearish: SELL only, no flip to LONG
-                        signal_msg += f" | ETH Bearish → SELL only (24h {day_change_pct:+.1f}%)"
-                    else:
-                        # ETH bullish or sideways: flip the SELL to a LONG
-                        is_double_sure_flip_long = True
-                        side = 'buy'
-                        signal_msg += f" | 🔄 Flipped to LONG (24h {day_change_pct:+.1f}%)"
-            else:
-                # RED/BUY (Falling Three): mirror of the green flip
-                if day_change_pct > 0:
-                    if eth_trend == "BULLISH":
-                        # ETH bullish: BUY only, no flip to SHORT
-                        signal_msg += f" | ETH Bullish → BUY only (24h {day_change_pct:+.1f}%)"
-                    else:
-                        # ETH sideways or bearish: flip the BUY to a SHORT
-                        is_double_sure_flip_short = True
-                        is_double_sure_red = False  # drops the "TP = red candle open" override
-                        side = 'sell'
-                        signal_msg += f" | 🔄 Flipped to SHORT (24h {day_change_pct:+.1f}%)"
-
-        # ==========================
-        # 30m / 1h: DOUBLE SURE BET ONLY
-        # ==========================
-        # Rising/Falling Three continuation & reversal signals (bullish_long,
-        # sideways schemes) still only trade on 5m/15m as before. 30m/1h
-        # candles are scanned purely to catch Double Sure Bets - any other
-        # signal on those timeframes is silently skipped.
-        if timeframe in ('30m', '1h') and not is_double_sure:
-            logging.info(f"{symbol} rejected - {timeframe} non-double-sure signal")
-            return
-
-# ==========================
-# ETH FILTER (bypassed entirely for a Double Sure Bet)
-# ==========================
-# NOTE: every rejection below is log-only - nothing is sent to Telegram.
-        if is_double_sure:
-            pass
-
-        elif eth_trend == "BULLISH":
-
-            # Rising continuation only - the reversal SELL case (which used
-            # the 'sideways' scheme) is rejected now, it was losing money.
-            if pattern == "Rising Three" and not is_reversal:
-                pass
-
-            else:
-                logging.info(f"{symbol} rejected - Bullish")
-                return
-
-        elif eth_trend == "SIDEWAYS":
-
-            if pattern == "Rising Three" and not is_reversal:
-                logging.info(f"{symbol} rejected - Sideways (Rising Three continuation)")
-            else:
-                logging.info(f"{symbol} rejected - Sideways")
-            return
-
-        elif eth_trend == "BEARISH":
-
-            logging.info(f"{symbol} rejected - Bearish")
-            return
-
-        # ==========================
-        # ETH EMA SYNC FILTER
-        # ==========================
-        # Applies to every signal that reaches this point (including Double
-        # Sure Bets). Rejections are log-only (no Telegram message).
-        sync_passed, sync_conflicts, sync_snapshots = check_eth_ema_sync(signal_time)
-        if not sync_passed:
-            logging.info(f"{symbol} rejected - EMA sync filter")
-            return
-
-        # 24h % change for this symbol (used for the danger/caution flag; may
-        # already be fetched above for the Double Sure 24h overrides)
-        if not day_change_fetched:
-            try:
-                ticker = await exchange.fetch_ticker(symbol)
-                day_change_pct = ticker.get('percentage') or 0.0
-            except Exception as e:
-                logging.warning(f"fetch_ticker failed for {symbol}: {e}")
-                day_change_pct = 0.0
-
-        is_danger = abs(candle_change_pct) > CANDLE_FLAG_PCT and abs(day_change_pct) > DAY_DANGER_PCT
-        is_caution = abs(candle_change_pct) > CANDLE_FLAG_PCT and not is_danger
-
-        # ==========================
-        # VOLATILITY REJECTION (all cases)
-        # ==========================
-        # HIGH VOLATILITY and SHARP MOVE signals are never traded, regardless
-        # of scheme (including Double Sure Bets). Log-only, no Telegram.
-        if is_danger or is_caution:
-            logging.info(f"{symbol} rejected - {'high volatility' if is_danger else 'sharp move'} "
-                         f"(candle {candle_change_pct:.2f}%, 24h {day_change_pct:+.2f}%)")
-            return
-
-        # Reuse the just-closed signal candle's close instead of an extra fetch_ticker
-        # round-trip - cuts latency between signal detection and order placement.
-        entry_price = round_price(symbol, candles[-2][4])
-
-        scheme_for_capital = determine_scheme(eth_trend, side == 'buy', is_reversal, is_double_sure, is_double_sure_dump, is_double_sure_flip_long, is_double_sure_flip_short)
-        if scheme_for_capital == 'double_sure_dump':
-            initial_capital = DS_DUMP_INITIAL_CAPITAL
-            trade_leverage = DS_DUMP_LEVERAGE
-        elif scheme_for_capital == 'double_sure_flip_long':
-            initial_capital = DS_FLIP_LONG_CAPITAL
-        elif scheme_for_capital == 'double_sure_flip_short':
-            initial_capital = DS_FLIP_SHORT_CAPITAL
-        elif scheme_for_capital == 'double_sure':
-            initial_capital = DOUBLE_SURE_RED_INITIAL_CAPITAL if is_double_sure_red else DOUBLE_SURE_CAPITAL
-        elif scheme_for_capital == 'bullish_long':
-            initial_capital = BULLISH_INITIAL_CAPITAL
-        else:
-            initial_capital = SIDEWAYS_INITIAL_CAPITAL
-
-        await prepare_symbol(symbol, trade_leverage)
-
-        amount_raw = (initial_capital * trade_leverage) / entry_price
-        amount = round_amount(symbol, amount_raw)
-        if amount <= 0: return
-
-        entry_order = await exchange.create_market_order(symbol, side, amount)
-        filled_price = round_price(symbol, entry_order.get('average') or entry_price)
-
-        dca_scheme, tp, dca1_level, dca2_level, sl_reference_price = compute_trade_plan(
-            symbol, eth_trend, side, is_reversal, big_open, filled_price, is_double_sure, is_double_sure_red,
-            pattern=pattern, big_high=big_high,
-            is_double_sure_dump=is_double_sure_dump, is_double_sure_flip_long=is_double_sure_flip_long,
-            is_double_sure_flip_short=is_double_sure_flip_short
-        )
-
-        # Place DCA1 (and DCA2, if this scheme has one) as resting limit orders
-        if dca_scheme == 'double_sure_dump':
-            dca1_capital = DS_DUMP_DCA1_CAPITAL
-        elif dca_scheme == 'double_sure_flip_long':
-            dca1_capital = DS_FLIP_LONG_DCA1_CAPITAL
-        elif dca_scheme == 'double_sure_flip_short':
-            dca1_capital = DS_FLIP_SHORT_DCA1_CAPITAL
-        elif dca_scheme == 'double_sure':
-            dca1_capital = DOUBLE_SURE_RED_DCA1_CAPITAL if is_double_sure_red else DOUBLE_SURE_GREEN_DCA1_CAPITAL
-        elif dca_scheme == 'bullish_long':
-            dca1_capital = BULLISH_DCA1_CAPITAL
-        else:
-            dca1_capital = SIDEWAYS_DCA1_CAPITAL
-
-        dca1_order = await place_dca_limit_order(symbol, side, dca1_capital, dca1_level, 'DCA1', leverage=trade_leverage, timeframe=timeframe)
-
-        dca2_order = None
-        if dca2_level is not None:
-            if dca_scheme == 'double_sure_dump':
-                dca2_capital = DS_DUMP_DCA2_CAPITAL
-            elif dca_scheme == 'double_sure':
-                dca2_capital = DOUBLE_SURE_RED_DCA2_CAPITAL if is_double_sure_red else DOUBLE_SURE_GREEN_DCA2_CAPITAL
-            else:
-                dca2_capital = SIDEWAYS_DCA2_CAPITAL
-            dca2_order = await place_dca_limit_order(symbol, side, dca2_capital, dca2_level, 'DCA2', leverage=trade_leverage, timeframe=timeframe)
-
-        opposite_side = 'sell' if side == 'buy' else 'buy'
-        tp_order = await place_tp_order(symbol, opposite_side, amount, tp, timeframe=timeframe)
-
-        initial_trade = {
-            'side': side,
-            'initial_price': filled_price,
-            'entries': [{
-                'price': filled_price,
-                'amount': amount,
-                'margin': initial_capital,
-                'ts': time.time(),
-                'stage': 0
-            }],
-            'avg_entry': filled_price,
-            'tp': tp,
-            'tp_initial': tp,  # immutable snapshot of the original TP — never overwritten
-            'dca_stage': 0,
-
-            'msg_id_initial': None,
-            'open_ts': time.time(),
-            'timeframe': timeframe,
-            'signal_reason': signal_msg,
-            'pattern': pattern,
-            'is_reversal': is_reversal,
-            'dca_scheme': dca_scheme,
-            'sl_reference_price': sl_reference_price,
-            'big_open': big_open,   # Double Sure RED/BUY TP target (red big candle's open)
-            'big_high': big_high,
-            'dca1_level': dca1_level,
-            'dca2_level': dca2_level,  # None for bullish_long / flip schemes
-            'tp_order_id': tp_order['id'] if tp_order else None,
-            'dca1_order_id': dca1_order['id'] if dca1_order else None,
-            'dca2_order_id': dca2_order['id'] if dca2_order else None,
-            'candle_change_pct': candle_change_pct,
-            'day_change_pct': day_change_pct,
-            'is_danger': is_danger,
-            'is_caution': is_caution,
-            'is_double_sure': is_double_sure,
-            'is_double_sure_red': is_double_sure_red,
-            'is_double_sure_dump': is_double_sure_dump,
-            'is_double_sure_flip_long': is_double_sure_flip_long,
-            'is_double_sure_flip_short': is_double_sure_flip_short,
-            'leverage': trade_leverage,
-            'upper_wick_pct': upper_w,
-            'lower_wick_pct': lower_w,
-        }
-
-        msg_text = build_trade_message(initial_trade, symbol)
-        mid = await send_telegram(msg_text)
-        initial_trade['msg_id_initial'] = mid
-
-        async with trade_lock:
-            open_trades[symbol] = initial_trade
-            await asyncio.to_thread(save_trades)
-
-        logging.info(f"Opened {side.upper()} {symbol} | {timeframe} | {pattern} {'- Strong Reversal' if is_reversal else '- Continuation'} | scheme={dca_scheme}")
-
-    except ccxt.InsufficientFunds:
-
-        dca_scheme, tp, dca1_level, dca2_level, sl_reference_price = compute_trade_plan(
-            symbol, eth_trend, side, is_reversal, big_open, entry_price, is_double_sure, is_double_sure_red,
-            pattern=pattern, big_high=big_high,
-            is_double_sure_dump=is_double_sure_dump, is_double_sure_flip_long=is_double_sure_flip_long,
-            is_double_sure_flip_short=is_double_sure_flip_short
-        )
-
-        scheme_for_capital = determine_scheme(eth_trend, side == 'buy', is_reversal, is_double_sure, is_double_sure_dump, is_double_sure_flip_long, is_double_sure_flip_short)
-        if scheme_for_capital == 'double_sure_dump':
-            required_margin = DS_DUMP_INITIAL_CAPITAL
-        elif scheme_for_capital == 'double_sure_flip_long':
-            required_margin = DS_FLIP_LONG_CAPITAL
-        elif scheme_for_capital == 'double_sure_flip_short':
-            required_margin = DS_FLIP_SHORT_CAPITAL
-        elif scheme_for_capital == 'double_sure':
-            required_margin = DOUBLE_SURE_RED_INITIAL_CAPITAL if is_double_sure_red else DOUBLE_SURE_CAPITAL
-        elif scheme_for_capital == 'bullish_long':
-            required_margin = BULLISH_INITIAL_CAPITAL
-        else:
-            required_margin = SIDEWAYS_INITIAL_CAPITAL
-
-        # Build a minimal trade-shaped dict (no entries actually filled) so we
-        # can reuse compute_projected_tps for the "TP after DCA1/DCA2" chain,
-        # same as a live trade message shows.
-        planned_amount = locals().get('amount') or round_amount(symbol, (required_margin * trade_leverage) / entry_price)
-        temp_tr = {
-            'side': side,
-            'entries': [{'price': entry_price, 'amount': planned_amount, 'stage': 0}],
-            'tp': tp,
-            'tp_initial': tp,
-            'dca_stage': 0,
-            'dca_scheme': dca_scheme,
-            'dca1_level': dca1_level,
-            'dca2_level': dca2_level,
-            'is_double_sure_red': is_double_sure_red,
-            'big_open': big_open,
-            'big_high': big_high,
-        }
-        projected = compute_projected_tps(symbol, temp_tr)
-
-        tp_chain = f"{entry_price:.6f} → {projected['initial']:.6f}"
-        if 'after_dca1' in projected:
-            tp_chain += f" → {projected['after_dca1']:.6f} (DCA1)"
-        if 'after_dca2' in projected:
-            tp_chain += f" → {projected['after_dca2']:.6f} (DCA2)"
-
-        dca2_str = f"{dca2_level:.6f}" if dca2_level is not None else "N/A (no DCA2)"
-
-        flag = ""
-        if is_double_sure:
-            flag += "🎯 DOUBLE SURE BET\n"
-        if is_double_sure_dump:
-            flag += "🌊 HUGE DUMP INCOMING\n"
-        if is_danger:
-            flag += "⚡ HIGH VOLATILITY\n"
-        elif is_caution:
-            flag += "🔸 SHARP MOVE\n"
-
-        await send_telegram(
-            f"{flag}"
-            f"⚠️ *INSUFFICIENT FUNDS*\n\n"
-            f"Symbol: {symbol}\n"
-            f"Side: {side.upper()}\n"
-            f"Pattern: {pattern}\n"
-            f"Timeframe: {timeframe}\n\n"
-            f"Entry: {entry_price:.6f}\n"
-            f"🧩 DCA Orders: DCA1: {dca1_level:.6f} | DCA2: {dca2_str}\n\n"
-            f"🎯 TP Path\n"
-            f"{tp_chain}\n\n"
-            f"🕯 Wick: Upper {upper_w:.1f}% | Lower {lower_w:.1f}%\n"
-            f"Δ Candle: {candle_change_pct:.2f}% | Δ 24h: {day_change_pct:+.2f}%\n"
-            f"Required Margin: ${required_margin:g}"
-        )
-
-        logging.warning(
-            f"Insufficient funds for initial trade on {symbol} ({timeframe})"
-        )
+        except ccxt.InsufficientFunds:
+            tp, dca1, dca2, _ = compute_trade_plan(symbol, plan_name, base, entry)
+            planned = amount or round_amount(symbol, capital * lev / entry)
+            temp = {**base, 'entries': [{'price': entry, 'amount': planned, 'stage': 0}],
+                    'tp': tp, 'tp_initial': tp, 'dca1_level': dca1, 'dca2_level': dca2}
+            chain = tp_path(entry, compute_projected_tps(symbol, temp), filled_mark=False)
+            dca2_str = f"{dca2:.6f}" if dca2 is not None else "N/A (no DCA2)"
+            flag = ("🎯 DOUBLE SURE BET\n" if is_ds else "") + ("🌊 HUGE DUMP INCOMING\n" if dump else "") + ("🚀 HUGE PUMP INCOMING\n" if pump else "") + ("⚠️ CAUTION: RISKY\n" if risky else "")
+            await send_telegram(
+                f"{flag}⚠️ *INSUFFICIENT FUNDS*\n\n"
+                f"Symbol: {symbol}\nSide: {side.upper()}\nPattern: {pattern}\nTimeframe: {timeframe}\n\n"
+                f"Entry: {entry:.6f}\n🧩 DCA Orders: DCA1: {dca1:.6f} | DCA2: {dca2_str}\n\n"
+                f"🎯 TP Path\n{chain}\n\n"
+                f"🕯 Wick: Upper {upper_w:.1f}% | Lower {lower_w:.1f}%\n"
+                f"Δ Candle: {change:.2f}% | Δ 24h: {day:+.2f}%\nRequired Margin: ${capital:g}")
 
     except Exception as e:
         logging.error(f"Trade failed {symbol}: {e}")
 
 # === SCANNING ===
-async def process_batch(symbols_chunk, timeframe):
-    tasks = [asyncio.create_task(process_symbol(s, timeframe)) for s in symbols_chunk]
-    await asyncio.gather(*tasks, return_exceptions=True)
+def next_candle_wait():
+    now = datetime.now(IST)
+    secs = 300 - (now.minute * 60 + now.second) % 300
+    return secs + 300 if secs < 30 else secs
 
 async def scan_loop(symbols):
+    size = math.ceil(len(symbols) / NUM_CHUNKS)
+    chunks = [symbols[i:i + size] for i in range(0, len(symbols), size)]
     while True:
-        wait_until = get_next_candle_close()
-        sleep_sec = max(0, wait_until - time.time())
-        logging.info(f"Next scan in ~{sleep_sec//60} min")
-        await asyncio.sleep(sleep_sec)
-
-        # Every tick is a 5-min mark, but 30m/1h candles only close every
-        # 6th/12th tick. Only scan a timeframe when its candle has actually
-        # just closed, so 30m/1h don't get hit with wasted API calls every
-        # 5 minutes for no new data.
-        #
-        # Binance candles close on UTC boundaries. IST is UTC+5:30, so using
-        # IST hour/minute for the modulo made the 1h scan fire at xx:00 IST
-        # - 30 minutes AFTER the real 1h close (xx:30 IST). Using the epoch
-        # minute of the scheduled tick keeps every timeframe aligned to the
-        # real candle close.
-        epoch_min = round(wait_until / 60)
-        due_tfs = [tf for tf in TIMEFRAMES if epoch_min % TF_INTERVAL_MINUTES[tf] == 0]
-
-        for tf in due_tfs:
+        wait = next_candle_wait()
+        wake = time.time() + wait
+        await asyncio.sleep(wait)
+        minute = round(wake / 60)     # epoch minute keeps 30m/1h aligned to Binance closes
+        for tf, mins in TF_INTERVAL_MINUTES.items():
+            if minute % mins:
+                continue
             logging.info(f"Scanning {tf}")
-            chunk_size = math.ceil(len(symbols) / NUM_CHUNKS)
-            chunks = [symbols[i:i+chunk_size] for i in range(0, len(symbols), chunk_size)]
             for i, chunk in enumerate(chunks):
-                await process_batch(chunk, tf)
+                # nothing can be traded in these two cases, so don't fetch at all
+                if len(open_trades) >= MAX_OPEN_TRADES or not eth_ema_sync_ok((minute - mins) * 60000):
+                    logging.info(f"Skipping {tf}: max trades or EMA sync")
+                    break
+                await asyncio.gather(*(process_symbol(s, tf) for s in chunk), return_exceptions=True)
                 if i < len(chunks) - 1:
                     await asyncio.sleep(BATCH_DELAY)
-        logging.info(f"Scan completed for: {due_tfs}")
-
-def get_next_candle_close():
-    now = get_ist_time()
-    secs = now.minute * 60 + now.second
-    secs_to = (5 * 60) - (secs % (5 * 60))
-    if secs_to < 30:
-        secs_to += 5 * 60
-    return time.time() + secs_to
 
 async def daily_summary():
     while True:
         await asyncio.sleep(86400)
         try:
-            closed = []
-            if os.path.exists(CLOSED_TRADE_FILE):
-                with open(CLOSED_TRADE_FILE) as f:
-                    closed = json.load(f)
-            total_pnl = sum(t.get('pnl_usdt', 0) for t in closed)
-            bal = await exchange.fetch_balance()
-            usdt = bal.get('USDT', {})
+            total_pnl = sum(t.get('pnl_usdt', 0) for t in read_json(CLOSED_TRADE_FILE, []))
+            usdt = (await exchange.fetch_balance()).get('USDT', {})
             total = usdt.get('free', 0) + usdt.get('total', 0)
-            msg = f"📊 *Daily Summary*\nTotal PnL: ${total_pnl:.2f}\nOpen: {len(open_trades)}\nBalance: ${total:.2f}"
-            await send_telegram(msg)
+            await send_telegram(f"📊 *Daily Summary*\nTotal PnL: ${total_pnl:.2f}\nOpen: {len(open_trades)}\nBalance: ${total:.2f}")
         except Exception as e:
             logging.error(f"Daily summary error: {e}")
 
 async def main():
-    global exchange
-    exchange = await initialize_exchange()
-    markets = exchange.markets
-    symbols = get_symbols(markets)
-    load_trades()
-    load_eth_history()
+    global exchange, open_trades, eth_history
+    exchange = ccxt.binance({'apiKey': API_KEY, 'secret': API_SECRET, 'enableRateLimit': True,
+                             'options': {'defaultType': 'future', 'marginMode': 'isolated'}})
+    await exchange.load_markets()
+    symbols = [s for s, m in exchange.markets.items() if 'USDT' in s and m.get('swap') and m.get('active', True)]
+    open_trades = read_json(TRADE_FILE, {})
+    eth_history = read_json(ETH_HISTORY_FILE, [])
     await update_eth_trend()
-
     logging.info(f"Starting bot with {len(symbols)} symbols")
-
-    startup_msg = f"🚀 **Bot Restarted** @ {get_ist_time().strftime('%Y-%m-%d %H:%M IST')}\nPatterns + Wick Filter | SL: trend-based | Insufficient Warning Active"
-    await send_telegram(startup_msg)
-
-    tasks = [
-    asyncio.create_task(scan_loop(symbols)),
-    asyncio.create_task(sl_monitor_loop()),
-    asyncio.create_task(order_monitor_loop()),
-    asyncio.create_task(daily_summary()),
-    asyncio.create_task(eth_filter_loop()),
-]
-    await asyncio.gather(*tasks)
+    await send_telegram(f"🚀 **Bot Restarted** @ {datetime.now(IST).strftime('%Y-%m-%d %H:%M IST')}\nPatterns + Wick Filter | SL: trend-based | Insufficient Warning Active")
+    await asyncio.gather(scan_loop(symbols), sl_monitor_loop(), order_monitor_loop(),
+                         daily_summary(), eth_filter_loop())
 
 if __name__ == "__main__":
     asyncio.run(main())

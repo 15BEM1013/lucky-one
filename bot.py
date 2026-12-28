@@ -27,10 +27,11 @@ NUM_CHUNKS = 8
 
 # TRADE SETTINGS
 LEVERAGE = 9
-ENTRY_CAPITAL = 5.0
-DCA_CAPITAL = 10.0              # each of DCA1 and DCA2
-SL_PCT = 8.0 / 100              # Double Sure: from the first entry price
-NON_DS_SL_PCT = 3.5 / 100       # non-DS: from the big candle open
+ENTRY_CAPITAL = 8.0
+DCA1_CAPITAL = 10.0
+DCA2_CAPITAL = 5.0
+DCA_CAPITAL = {1: DCA1_CAPITAL, 2: DCA2_CAPITAL}
+SL_PCT = 8.0 / 100              # from the first entry price, all trades
 
 # DOUBLE SURE
 DOUBLE_SURE_WICK_PCT = 10.0     # both wicks above this % of body
@@ -95,8 +96,6 @@ sent_signals = {}
 open_trades = {}
 pending_symbols = set()
 position_checked = {}
-prepared_symbols = set()
-symbol_leverage = {}
 
 eth_trend = "SIDEWAYS"
 eth_last_candle = None
@@ -179,15 +178,23 @@ def get_symbols(markets):
     return [s for s in markets if 'USDT' in s and markets[s].get('swap') and markets[s].get('active', True)]
 
 async def prepare_symbol(symbol):
+    """Returns True only when the coin is confirmed at isolated margin and LEVERAGE."""
     try:
-        if symbol not in prepared_symbols:
-            await exchange.set_margin_mode('isolated', symbol)
-            prepared_symbols.add(symbol)
-        if symbol_leverage.get(symbol) != LEVERAGE:
-            await exchange.set_leverage(LEVERAGE, symbol)
-            symbol_leverage[symbol] = LEVERAGE
+        await exchange.set_margin_mode('isolated', symbol)
     except Exception as e:
-        logging.warning(f"Prepare {symbol} failed: {e}")
+        if '-4046' not in str(e):   # -4046 = already isolated, which is fine
+            logging.error(f"Margin mode failed {symbol}: {e}")
+            await send_telegram(f"⚠️ TRADE SKIPPED: could not set isolated margin for {symbol}")
+            return False
+    try:
+        r = await exchange.set_leverage(LEVERAGE, symbol)
+        if int(r['leverage']) != LEVERAGE:
+            raise ValueError(f"exchange reports {r['leverage']}x")
+        return True
+    except Exception as e:
+        logging.error(f"Leverage failed {symbol}: {e}")
+        await send_telegram(f"⚠️ TRADE SKIPPED: could not set {LEVERAGE}x for {symbol}")
+        return False
 
 async def position_size(sym):
     positions = await exchange.fetch_positions([sym])
@@ -217,21 +224,20 @@ async def place_limit_order(sym, side, amount, price, label, reduce_only=False):
         params = {'reduceOnly': True} if reduce_only else {}
         return await exchange.create_order(sym, 'limit', side, amount, price, params)
     except ccxt.InsufficientFunds:
-        await send_telegram(f"⚠️ *{label} ORDER NOT PLACED (Insufficient Funds)*\nSymbol: {sym}\nPrice: {price:.6f}")
+        await send_telegram(f"⚠️ *{label} ORDER NOT PLACED (Insufficient Funds)*\n"
+                            f"Symbol: {sym}\nSide: {side.upper()}\nPrice: {price:.6f}\n"
+                            f"Required Margin: ${amount * price / LEVERAGE:.2f}")
         return None
     except Exception as e:
         logging.error(f"Place {label} order failed {sym}: {e}")
         return None
 
-def stop_price(sym, side, ref, pct=SL_PCT):
-    return round_price(sym, ref * (1 - pct) if side == 'buy' else ref * (1 + pct))
+def stop_price(sym, side, entry):
+    return round_price(sym, entry * (1 - SL_PCT) if side == 'buy' else entry * (1 + SL_PCT))
 
-def sl_terms(tr):
-    return tr.get('sl_ref', tr['initial_price']), tr.get('sl_pct', SL_PCT)
-
-async def place_stop_order(sym, side, ref, pct=SL_PCT):
+async def place_stop_order(sym, side, entry):
     """Stop-loss stored on Binance (Algo Order endpoint), closes the whole position."""
-    price = stop_price(sym, side, ref, pct)
+    price = stop_price(sym, side, entry)
     try:
         r = await exchange.request('algoOrder', 'fapiPrivate', 'POST', {
             'algoType': 'CONDITIONAL', 'symbol': exchange.market_id(sym),
@@ -372,7 +378,6 @@ async def update_eth_trend():
         latest = phases[-1][2]
 
         ema9, ema21 = calculate_ema(closes, 9), calculate_ema(closes, 21)
-        eth_history[:] = [h for h in eth_history if h['time'] != candles[-1][0]]
         eth_history.append({'time': candles[-1][0], 'ema9': ema9, 'ema21': ema21})
         del eth_history[:-ETH_HISTORY_MAX]
         write_json(ETH_HISTORY_FILE, eth_history)
@@ -398,22 +403,20 @@ async def eth_filter_loop():
         await update_eth_trend()
         await asyncio.sleep(60)
 
-def last_three_eth():
-    """Newest 3 ETH readings, or [] unless they are consecutive hours up to now."""
-    hour = 3_600_000
-    latest = int(time.time() * 1000) // hour * hour - hour
-    last = eth_history[-3:]
-    return last if [h['time'] for h in last] == [latest - 2 * hour, latest - hour, latest] else []
+def check_eth_ema_sync(signal_time):
+    """Reject if EMA9 and EMA21 moved opposite ways in either of the last 2 steps."""
+    last = [h for h in eth_history if h['time'] < signal_time][-3:]
+    if len(last) < 3:
+        return True
+    for a, b in zip(last, last[1:]):
+        if (b['ema9'] - a['ema9']) * (b['ema21'] - a['ema21']) < 0:
+            return False
+    return True
 
-def check_eth_ema_sync():
-    """All timeframes: EMA9 and EMA21 never move opposite ways (flat is fine)."""
-    v = [(round(h['ema9'], 2), round(h['ema21'], 2)) for h in last_three_eth()]
-    return len(v) == 3 and all((b[0] - a[0]) * (b[1] - a[1]) >= 0 for a, b in zip(v, v[1:]))
-
-def my_rule(trend, pattern, day_change):
+def my_rule(signal_time, trend, pattern, day_change):
     """Returns (group number or None, 'buy'/'sell' or None)."""
-    last = last_three_eth()
-    if not last:
+    last = [h for h in eth_history if h['time'] < signal_time][-3:]
+    if len(last) < 3 or any(b['time'] - a['time'] != 3600000 for a, b in zip(last, last[1:])):
         return None, None
 
     def moves(values):
@@ -435,11 +438,10 @@ def my_rule(trend, pattern, day_change):
     return None, None
 
 # === TP / DCA PLAN ===
-def make_plan(symbol, side, rising, entry, candle, is_ds):
+def make_plan(symbol, side, rising, entry, candle):
     o, h, l, c = candle[1:5]
     if rising and side == 'buy':
-        dca1 = l if is_ds else o
-        dca2 = dca1 * 0.975
+        dca1, dca2 = l, l * 0.975
         tps = [entry * 1.01, h, None]           # None = average entry + 0.2%
     elif rising:
         dca1, dca2 = entry * 1.01, entry * 1.01 * 1.025
@@ -455,30 +457,20 @@ def make_plan(symbol, side, rising, entry, candle, is_ds):
 
 def stage_tp(sym, tr, stage, avg):
     target = tr['plan']['tps'][stage]
-    if target is None:
-        return round_price(sym, avg * 1.002)
-    if tr['side'] == 'sell' and target >= avg:   # short TP must be below average
-        return round_price(sym, avg * 0.998)
-    return target
+    return target if target is not None else round_price(sym, avg * 1.002)
 
 def tp_path(sym, tr):
     if not tr.get('plan'):   # trade opened by the old bot
         return f"{tr['initial_price']:.6f} → {tr['tp']:.6f}"
     stage = tr['dca_stage']
-    amount = sum(e['amount'] for e in tr['entries'] if e['stage'] <= 1)
-    value = sum(e['price'] * e['amount'] for e in tr['entries'] if e['stage'] <= 1)
-    if stage < 1:
-        add = DCA_CAPITAL * LEVERAGE / tr['dca1_level']
-        amount += add
-        value += add * tr['dca1_level']
-    first = tr['plan']['tps'][0]
-    second = stage_tp(sym, tr, 1, value / amount)
-    amount += sum(e['amount'] for e in tr['entries'] if e['stage'] == 2)
-    value += sum(e['price'] * e['amount'] for e in tr['entries'] if e['stage'] == 2)
-    if stage < 2:
-        add = DCA_CAPITAL * LEVERAGE / tr['dca2_level']
-        amount += add
-        value += add * tr['dca2_level']
+    amount = sum(e['amount'] for e in tr['entries'])
+    value = sum(e['price'] * e['amount'] for e in tr['entries'])
+    for n in (1, 2):
+        if stage < n:
+            add = DCA_CAPITAL[n] * LEVERAGE / tr[f'dca{n}_level']
+            amount += add
+            value += add * tr[f'dca{n}_level']
+    first, second = tr['plan']['tps'][0], tr['plan']['tps'][1]
     third = stage_tp(sym, tr, 2, value / amount)
     return (f"{tr['initial_price']:.6f} → {first:.6f} → {second:.6f} (DCA1{' ✓' if stage >= 1 else ''})"
             f" → {third:.6f} (DCA2{' ✓' if stage >= 2 else ''})")
@@ -495,6 +487,8 @@ def build_trade_message(tr, sym, hit_type=None, exit_price=None, pnl_usdt=None, 
     lines = [divider]
     if hit_type:
         lines.append(f"{'✅' if hit_type == 'TP' else '❌'} {hit_type} HIT — {'LONG' if is_long else 'SHORT'} {sym}")
+        if tr.get('is_double_sure'):
+            lines.append("🎯 DOUBLE SURE BET")
     else:
         if tr.get('is_double_sure'):
             lines.append("🎯 DOUBLE SURE BET")
@@ -521,12 +515,12 @@ def build_trade_message(tr, sym, hit_type=None, exit_price=None, pnl_usdt=None, 
 
     lines += ["🎯 TP Path", tp_path(sym, tr), ""]
     sign = "-" if is_long else "+"
-    sl_ref, sl_pct = sl_terms(tr)
-    lines.append(f"🛡 SL: `{stop_price(sym, tr['side'], sl_ref, sl_pct):.6f}` ({sign}{sl_pct * 100:.1f}%)")
+    lines.append(f"🛡 SL: `{stop_price(sym, tr['side'], tr['initial_price']):.6f}` ({sign}{SL_PCT * 100:.1f}%)")
     lines.append("")
     lines.append(f"🕯 Wick: Upper {tr.get('upper_wick_pct', 0):.1f}% | Lower {tr.get('lower_wick_pct', 0):.1f}%")
     lines.append(f"📊 Δ Candle: {tr.get('candle_change_pct', 0):.2f}%  |  Δ 24h: {tr.get('day_change_pct', 0):+.2f}%")
-    lines.append(f"🔍 {tr.get('pattern', 'Pattern')}")
+    kind = "Strong Rejection" if tr.get('is_reversal') else "Continuation"
+    lines.append(f"🔍 {tr.get('pattern', 'Pattern')} ({kind})")
     if tr.get('signal_reason'):
         lines.append(tr['signal_reason'])
 
@@ -561,7 +555,7 @@ async def handle_dca_filled(sym, tr, order, stage):
     tr['entries'].append({
         'price': round_price(sym, order.get('average') or order.get('price')),
         'amount': order.get('filled') or order.get('amount'),
-        'margin': DCA_CAPITAL, 'ts': time.time(), 'stage': stage})
+        'margin': DCA_CAPITAL[stage], 'ts': time.time(), 'stage': stage})
     total = sum(e['amount'] for e in tr['entries'])
     tr['avg_entry'] = sum(e['price'] * e['amount'] for e in tr['entries']) / total
     tr['dca_stage'] = max(tr['dca_stage'], stage)
@@ -672,7 +666,7 @@ async def sl_monitor_loop():
                         current = tickers.get(sym, {}).get('last')
                         if not tr or not current:
                             continue
-                        sl = stop_price(sym, tr['side'], *sl_terms(tr))
+                        sl = stop_price(sym, tr['side'], tr['initial_price'])
                         if (current <= sl) if tr['side'] == 'buy' else (current >= sl):
                             await close_trade(sym, "SL", current)
         except Exception as e:
@@ -682,7 +676,7 @@ async def sl_monitor_loop():
 async def attach_missing_stops():
     for sym, tr in list(open_trades.items()):
         if not tr.get('sl_order_id'):
-            tr['sl_order_id'] = await place_stop_order(sym, tr['side'], *sl_terms(tr))
+            tr['sl_order_id'] = await place_stop_order(sym, tr['side'], tr['initial_price'])
     save_trades()
 
 # === SIGNAL PROCESSING ===
@@ -715,7 +709,7 @@ async def process_symbol(symbol, timeframe):
         is_ds = upper_w > DOUBLE_SURE_WICK_PCT and lower_w > DOUBLE_SURE_WICK_PCT
         if timeframe in ('30m', '1h') and not is_ds:
             return
-        if not check_eth_ema_sync():
+        if not check_eth_ema_sync(signal_time):
             logging.info(f"{symbol} rejected - EMA sync filter")
             return
 
@@ -743,7 +737,7 @@ async def process_symbol(symbol, timeframe):
             elif not rising and day_change > 0 and trend != "BULLISH":
                 bot_side = 'sell'
 
-            group, rule_side = my_rule(trend, pattern, day_change)
+            group, rule_side = my_rule(signal_time, trend, pattern, day_change)
 
             if rising and day_change > DS_DUMP_DAY_CHANGE_PCT:
                 side, source = 'sell', "Exception: huge dump"
@@ -772,25 +766,46 @@ async def process_symbol(symbol, timeframe):
         reserved = True
 
         entry_price = round_price(symbol, candles[-2][4])
+        colour = "Green" if rising else "Red"
+        wicks = f"Upper:{upper_w:.1f}% Lower:{lower_w:.1f}%"
+        head = f"Double Sure Bet | {wicks} Body:{candle_change:.2f}%" if is_ds else f"{colour} Candle | {wicks}"
+        reason = f"{head} → {side.upper()}\n{source} → {side.upper()}"
         amount = round_amount(symbol, ENTRY_CAPITAL * LEVERAGE / entry_price)
         if amount <= 0:
             return
-        await prepare_symbol(symbol)
+        if not await prepare_symbol(symbol):
+            return
         try:
             entry_order = await exchange.create_market_order(symbol, side, amount)
         except ccxt.InsufficientFunds:
-            await send_telegram(f"⚠️ *INSUFFICIENT FUNDS*\nSymbol: {symbol}\nSide: {side.upper()}\n"
-                                f"Pattern: {pattern}\nTimeframe: {timeframe}\nRequired Margin: ${ENTRY_CAPITAL:g}")
+            plan = make_plan(symbol, side, rising, entry_price, big)
+            preview = {'plan': plan, 'initial_price': entry_price, 'dca_stage': 0,
+                       'entries': [{'price': entry_price, 'amount': amount}],
+                       'dca1_level': plan['dca1'], 'dca2_level': plan['dca2']}
+            sign = "-" if side == 'buy' else "+"
+            kind = "Strong Rejection" if is_reversal or is_ds else "Continuation"
+            lines = (["🎯 DOUBLE SURE BET"] if is_ds else []) + tags + [
+                "⚠️ *INSUFFICIENT FUNDS*", "",
+                f"Symbol: {symbol}", f"Side: {side.upper()}",
+                f"Pattern: {pattern} ({kind})", f"Timeframe: {timeframe}", "",
+                f"📥 Entry: {entry_price:.6f}",
+                f"🧩 DCA Orders: DCA1: {plan['dca1']:.6f} | DCA2: {plan['dca2']:.6f}", "",
+                "🎯 TP Path", tp_path(symbol, preview), "",
+                f"🛡 SL: {stop_price(symbol, side, entry_price):.6f} ({sign}{SL_PCT * 100:.1f}%)",
+                f"🕯 Wick: Upper {upper_w:.1f}% | Lower {lower_w:.1f}%",
+                f"📊 Δ Candle: {candle_change:.2f}% | Δ 24h: {day_change:+.2f}%",
+                reason, "",
+                f"Required Margin: ${ENTRY_CAPITAL:g} (+ ${DCA1_CAPITAL:g} DCA1 + ${DCA2_CAPITAL:g} DCA2) at {LEVERAGE}x"]
+            await send_telegram("\n".join(lines))
             return
         filled = round_price(symbol, entry_order.get('average') or entry_price)
 
-        plan = make_plan(symbol, side, rising, filled, big, is_ds)
-        sl_ref, sl_pct = (filled, SL_PCT) if is_ds else (big[1], NON_DS_SL_PCT)
+        plan = make_plan(symbol, side, rising, filled, big)
         close_side = 'sell' if side == 'buy' else 'buy'
         sl_id, dca1, dca2, tp_order = await asyncio.gather(
-            place_stop_order(symbol, side, sl_ref, sl_pct),
-            place_limit_order(symbol, side, DCA_CAPITAL * LEVERAGE / plan['dca1'], plan['dca1'], 'DCA1'),
-            place_limit_order(symbol, side, DCA_CAPITAL * LEVERAGE / plan['dca2'], plan['dca2'], 'DCA2'),
+            place_stop_order(symbol, side, filled),
+            place_limit_order(symbol, side, DCA1_CAPITAL * LEVERAGE / plan['dca1'], plan['dca1'], 'DCA1'),
+            place_limit_order(symbol, side, DCA2_CAPITAL * LEVERAGE / plan['dca2'], plan['dca2'], 'DCA2'),
             place_limit_order(symbol, close_side, amount, plan['tps'][0], 'TP', reduce_only=True),
         )
 
@@ -802,10 +817,9 @@ async def process_symbol(symbol, timeframe):
             'tp_order_id': tp_order['id'] if tp_order else None,
             'dca1_order_id': dca1['id'] if dca1 else None,
             'dca2_order_id': dca2['id'] if dca2 else None,
-            'sl_order_id': sl_id, 'sl_ref': sl_ref, 'sl_pct': sl_pct,
-            'msg_id_initial': None, 'open_ts': time.time(),
+            'sl_order_id': sl_id, 'msg_id_initial': None, 'open_ts': time.time(),
             'timeframe': timeframe, 'pattern': pattern, 'is_double_sure': is_ds,
-            'signal_reason': f"{source} → {side.upper()}", 'tags': tags,
+            'signal_reason': reason, 'is_reversal': is_reversal or is_ds, 'tags': tags,
             'candle_change_pct': candle_change, 'day_change_pct': day_change,
             'upper_wick_pct': upper_w, 'lower_wick_pct': lower_w,
         }
@@ -841,7 +855,6 @@ async def scan_loop(symbols):
         epoch_min = round(wait_until / 60)
         due = [tf for tf in TIMEFRAMES if epoch_min % TF_INTERVAL_MINUTES[tf] == 0]
 
-        await asyncio.sleep(2)     # let Binance close the 1h candle
         await update_eth_trend()   # newest ETH snapshot before scanning
         size = math.ceil(len(symbols) / NUM_CHUNKS)
         chunks = [symbols[i:i + size] for i in range(0, len(symbols), size)]
@@ -875,7 +888,7 @@ async def main():
 
     logging.info(f"Starting bot with {len(symbols)} symbols")
     await send_telegram(f"🚀 **Bot Restarted** @ {get_ist_time().strftime('%Y-%m-%d %H:%M IST')}\n"
-                        f"29 Groups | $5 + $10 + $10 | SL DS 8%, non-DS 3.5%")
+                        f"29 Groups | ${ENTRY_CAPITAL:g} + ${DCA1_CAPITAL:g} + ${DCA2_CAPITAL:g} | SL {SL_PCT * 100:g}%")
     await asyncio.gather(scan_loop(symbols), sl_monitor_loop(), order_monitor_loop(),
                          daily_summary(), eth_filter_loop())
 

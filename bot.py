@@ -27,11 +27,19 @@ NUM_CHUNKS = 8
 
 # TRADE SETTINGS
 LEVERAGE = 9
-ENTRY_CAPITAL = 8.0
-DCA1_CAPITAL = 10.0
-DCA2_CAPITAL = 5.0
+ENTRY_CAPITAL = 25.0
+DCA1_CAPITAL = 50.0
+DCA2_CAPITAL = 25.0
 DCA_CAPITAL = {1: DCA1_CAPITAL, 2: DCA2_CAPITAL}
-SL_PCT = 8.0 / 100              # from the first entry price, all trades
+SL_PCT = 6.5 / 100              # from the first entry price, all trades
+
+# SAFETY NET: close 70% of the position at 70% of the way from avg entry to TP
+SAFETY_SHARE = 0.70             # part of the position
+SAFETY_DISTANCE = 0.70          # part of the distance to TP
+
+# REVERSAL: Double Sure, my Groups 1-4, 24h change close to zero
+REVERSAL_GROUPS = (1, 2, 3, 4)
+REVERSAL_RANGE_PCT = 0.5
 
 # DOUBLE SURE
 DOUBLE_SURE_WICK_PCT = 10.0     # both wicks above this % of body
@@ -41,12 +49,16 @@ DS_PUMP_DAY_CHANGE_PCT = -20.0  # DS Falling, 24h below -> BUY
 TP_CHECK_INTERVAL = 3.0
 ORDER_CHECK_INTERVAL = 2.0
 POSITION_CHECK_INTERVAL = 10.0
+MISMATCH_LIMIT = 3              # size differences in a row = manual change
 MAX_OPEN_TRADES = 5
 
 TRADE_FILE = 'open_trades.json'
 CLOSED_TRADE_FILE = 'closed_trades.json'
 ETH_HISTORY_FILE = 'eth_history.json'
+RELEASED_FILE = 'released_stops.json'
 ETH_HISTORY_MAX = 50
+
+ORDER_KEYS = ('tp_order_id', 'tp1_order_id', 'dca1_order_id', 'dca2_order_id')
 
 API_KEY = os.getenv('BINANCE_API_KEY')
 API_SECRET = os.getenv('BINANCE_SECRET')
@@ -84,7 +96,7 @@ GROUPS = {
     22: ("DU DU D-", "SF+L SF-S"),
     23: ("DD DD -U", "BF+S BR-S"),
     24: ("UD UD -D", "SR+S SF-L"),
-    25: ("UD UD DD", "UF+L UF-S"),
+    25: ("UD UD DD", "UF+L UF-S SF+L"),
     26: ("DU DU -U", "UF-L"),
     27: ("UU UU U-", "UR+S"),
     28: ("DU DU DD", "SR+L SR-L"),
@@ -96,6 +108,7 @@ sent_signals = {}
 open_trades = {}
 pending_symbols = set()
 position_checked = {}
+released_stops = {}   # symbol -> stop id of a trade handed over to manual
 
 eth_trend = "SIDEWAYS"
 eth_last_candle = None
@@ -172,7 +185,7 @@ def round_amount(symbol, amt):
     try:
         return float(exchange.amount_to_precision(symbol, amt))
     except Exception:
-        return amt
+        return 0.0 if amt <= 0 else amt
 
 def get_symbols(markets):
     return [s for s in markets if 'USDT' in s and markets[s].get('swap') and markets[s].get('active', True)]
@@ -378,9 +391,11 @@ async def update_eth_trend():
         latest = phases[-1][2]
 
         ema9, ema21 = calculate_ema(closes, 9), calculate_ema(closes, 21)
-        eth_history.append({'time': candles[-1][0], 'ema9': ema9, 'ema21': ema21})
-        del eth_history[:-ETH_HISTORY_MAX]
-        write_json(ETH_HISTORY_FILE, eth_history)
+        # a restart must not append the same candle twice
+        if not eth_history or eth_history[-1]['time'] != candles[-1][0]:
+            eth_history.append({'time': candles[-1][0], 'ema9': ema9, 'ema21': ema21})
+            del eth_history[:-ETH_HISTORY_MAX]
+            write_json(ETH_HISTORY_FILE, eth_history)
 
         eth_trend = "BULLISH" if "Bullish" in latest else "BEARISH" if "Bearish" in latest else "SIDEWAYS"
         next_phase, confidence = NEXT_PHASE.get(latest, ("Unknown", "Low"))
@@ -441,14 +456,14 @@ def my_rule(signal_time, trend, pattern, day_change):
 def make_plan(symbol, side, rising, entry, candle):
     o, h, l, c = candle[1:5]
     if rising and side == 'buy':
-        dca1, dca2 = l, l * 0.975
-        tps = [entry * 1.01, h, None]           # None = average entry + 0.2%
+        dca1, dca2 = o, o * 0.975
+        tps = [entry * 1.01, h, o * 0.997]
     elif rising:
         dca1, dca2 = entry * 1.01, entry * 1.01 * 1.025
-        tps = [o, h, h * 1.002]
+        tps = [entry * 0.99, h, h * 1.0025]
     elif side == 'buy':
         dca1, dca2 = entry * 0.99, entry * 0.99 * 0.975
-        tps = [o, (o + c) / 2, c]
+        tps = [o, (h + l) / 2, c]
     else:
         dca1, dca2 = o, o * 1.025
         tps = [entry * 0.99, c, o * 1.002]
@@ -456,22 +471,30 @@ def make_plan(symbol, side, rising, entry, candle):
             'tps': [None if t is None else round_price(symbol, t) for t in tps]}
 
 def stage_tp(sym, tr, stage, avg):
+    if not tr.get('plan'):   # trade opened by the old bot
+        return round_price(sym, avg * (1.008 if tr['side'] == 'buy' else 0.992))
     target = tr['plan']['tps'][stage]
     return target if target is not None else round_price(sym, avg * 1.002)
 
+def safety_price(sym, side, avg, tp):
+    """70% of the way from avg entry to TP, or None if that TP would not make a profit."""
+    if (tp <= avg) if side == 'buy' else (tp >= avg):
+        return None
+    return round_price(sym, avg + (tp - avg) * SAFETY_DISTANCE)
+
 def tp_path(sym, tr):
-    if not tr.get('plan'):   # trade opened by the old bot
+    if not tr.get('plan'):
         return f"{tr['initial_price']:.6f} → {tr['tp']:.6f}"
     stage = tr['dca_stage']
-    amount = sum(e['amount'] for e in tr['entries'])
-    value = sum(e['price'] * e['amount'] for e in tr['entries'])
+    qty = tr.get('qty', sum(e['amount'] for e in tr['entries']))
+    value = qty * tr.get('avg_entry', tr['initial_price'])
     for n in (1, 2):
         if stage < n:
             add = DCA_CAPITAL[n] * LEVERAGE / tr[f'dca{n}_level']
-            amount += add
+            qty += add
             value += add * tr[f'dca{n}_level']
     first, second = tr['plan']['tps'][0], tr['plan']['tps'][1]
-    third = stage_tp(sym, tr, 2, value / amount)
+    third = stage_tp(sym, tr, 2, value / qty) if qty else tr['tp']
     return (f"{tr['initial_price']:.6f} → {first:.6f} → {second:.6f} (DCA1{' ✓' if stage >= 1 else ''})"
             f" → {third:.6f} (DCA2{' ✓' if stage >= 2 else ''})")
 
@@ -486,7 +509,9 @@ def build_trade_message(tr, sym, hit_type=None, exit_price=None, pnl_usdt=None, 
     divider = "━━━━━━━━━━━━━━━"
     lines = [divider]
     if hit_type:
-        lines.append(f"{'✅' if hit_type == 'TP' else '❌'} {hit_type} HIT — {'LONG' if is_long else 'SHORT'} {sym}")
+        icon = '✅' if hit_type == 'TP' else '❌' if hit_type == 'SL' else '✋'
+        lines.append(f"{icon} {hit_type} {'HIT' if hit_type != 'MANUAL' else 'TAKEOVER'} — "
+                     f"{'LONG' if is_long else 'SHORT'} {sym}")
         if tr.get('is_double_sure'):
             lines.append("🎯 DOUBLE SURE BET")
     else:
@@ -501,7 +526,7 @@ def build_trade_message(tr, sym, hit_type=None, exit_price=None, pnl_usdt=None, 
     lines.append(f"💰 Margin: ${margin:g}  ({tr.get('leverage', LEVERAGE)}x)")
     lines.append("")
     lines.append("Entries: " + " | ".join(
-        f"{'Initial' if e['stage'] == 0 else 'DCA' + str(e['stage'])}: {e['price']:.6f} (${e['margin']:g})"
+        f"{'Initial' if e['stage'] == 0 else 'DCA' + str(e['stage'])}: {e['price']:.6f} (${e['margin']:.3g})"
         for e in tr['entries']))
     if len(tr['entries']) > 1:
         lines.append(f"Avg: `{tr['avg_entry']:.6f}`")
@@ -513,7 +538,14 @@ def build_trade_message(tr, sym, hit_type=None, exit_price=None, pnl_usdt=None, 
         if pending:
             lines += ["🧩 DCA Orders: " + " | ".join(pending), ""]
 
-    lines += ["🎯 TP Path", tp_path(sym, tr), ""]
+    lines += ["🎯 TP Path", tp_path(sym, tr)]
+    if not hit_type:
+        early = safety_price(sym, tr['side'], tr['avg_entry'], tr['tp'])
+        if tr.get('booked'):
+            lines.append("🪙 70% booked, rest waiting for full TP")
+        elif early is not None:
+            lines.append(f"🪙 70% at `{early:.6f}` | 30% at `{tr['tp']:.6f}`")
+    lines.append("")
     sign = "-" if is_long else "+"
     lines.append(f"🛡 SL: `{stop_price(sym, tr['side'], tr['initial_price']):.6f}` ({sign}{SL_PCT * 100:.1f}%)")
     lines.append("")
@@ -524,78 +556,194 @@ def build_trade_message(tr, sym, hit_type=None, exit_price=None, pnl_usdt=None, 
     if tr.get('signal_reason'):
         lines.append(tr['signal_reason'])
 
-    if hit_type:
-        lines += ["", f"📤 Exit: `{exit_price:.6f}`",
+    if hit_type == 'MANUAL':
+        lines += ["", "✋ You changed this trade. Bot TP/DCA orders cancelled, stop-loss left on Binance.",
+                  f"💵 Booked by bot before that: ${pnl_usdt:+.2f}"]
+    elif hit_type:
+        lines += ["", f"📤 Avg Exit: `{exit_price:.6f}`",
                   f"⏱ Duration: {format_duration(time.time() - tr['open_ts'])}", "",
                   f"💵 PnL: {pnl_pct:+.2f}% (${pnl_usdt:+.2f}) {'🟢' if pnl_usdt >= 0 else '🔴'}"]
     return "\n".join(lines)
 
-# === TRADE MANAGEMENT (call these while holding trade_lock) ===
-async def replace_tp(sym, tr):
-    await cancel_order_safe(sym, tr.get('tp_order_id'))
-    close_side = 'sell' if tr['side'] == 'buy' else 'buy'
-    order = await place_limit_order(sym, close_side, await position_size(sym), tr['tp'], 'TP', reduce_only=True)
-    tr['tp_order_id'] = order['id'] if order else None
-    save_trades()
-
-async def move_tp(sym, tr):
-    """Move TP to the level for the current DCA stage."""
-    is_long = tr['side'] == 'buy'
-    avg, stage = tr['avg_entry'], tr['dca_stage']
-    if tr.get('plan'):
-        tr['tp'] = stage_tp(sym, tr, stage, avg)
-    else:
-        tr['tp'] = round_price(sym, avg * (1.008 if is_long else 0.992))
-    if (tr['tp'] < avg) if is_long else (tr['tp'] > avg):
-        add_tag(tr, f"⚠️ TP{stage + 1} is past breakeven: it exits at a loss")
-    await replace_tp(sym, tr)
+async def refresh_message(sym, tr):
     await edit_telegram_message(tr.get('msg_id_initial'), build_trade_message(tr, sym))
 
-async def handle_dca_filled(sym, tr, order, stage):
-    tr['entries'].append({
-        'price': round_price(sym, order.get('average') or order.get('price')),
-        'amount': order.get('filled') or order.get('amount'),
-        'margin': DCA_CAPITAL[stage], 'ts': time.time(), 'stage': stage})
-    total = sum(e['amount'] for e in tr['entries'])
-    tr['avg_entry'] = sum(e['price'] * e['amount'] for e in tr['entries']) / total
-    tr['dca_stage'] = max(tr['dca_stage'], stage)
-    tr[f'dca{stage}_order_id'] = None
+# === TRADE MANAGEMENT (call these while holding trade_lock) ===
+def upgrade_trade(tr):
+    """Add the new fields to trades saved by the previous version."""
+    if 'qty' not in tr:
+        tr['qty'] = sum(e['amount'] for e in tr['entries'])
+        tr['refresh'] = True
+    for key, value in (('tp1_order_id', None), ('booked', False), ('realized', 0.0),
+                       ('exit_qty', 0.0), ('exit_value', 0.0), ('seen', {}), ('mismatch', 0)):
+        tr.setdefault(key, value)
+
+def add_exit(tr, amount, price):
+    direction = 1 if tr['side'] == 'buy' else -1
+    tr['realized'] += (price - tr['avg_entry']) * amount * direction
+    tr['exit_qty'] += amount
+    tr['exit_value'] += amount * price
+    tr['qty'] = max(tr['qty'] - amount, 0.0)
+
+def apply_fill(sym, tr, key, order):
+    """Record whatever this bot order has filled since we last looked."""
+    oid = str(order['id'])
+    filled = float(order.get('filled') or 0)
+    cost = filled * float(order.get('average') or order.get('price') or 0)
+    old_filled, old_cost = tr['seen'].get(oid, (0.0, 0.0))
+    amount = filled - old_filled
+    if amount <= 0:
+        return False
+    price = (cost - old_cost) / amount
+    tr['seen'][oid] = (filled, cost)
+
+    if key.startswith('dca'):
+        stage = int(key[3])
+        total = tr['qty'] + amount
+        tr['avg_entry'] = (tr['avg_entry'] * tr['qty'] + price * amount) / total
+        tr['qty'] = total
+        margin = amount * price / tr.get('leverage', LEVERAGE)
+        entry = next((e for e in tr['entries'] if e['stage'] == stage), None)
+        if entry:
+            all_amount = entry['amount'] + amount
+            entry['price'] = round_price(sym, (entry['price'] * entry['amount'] + price * amount) / all_amount)
+            entry['amount'] = all_amount
+            entry['margin'] += margin
+        else:
+            tr['entries'].append({'price': round_price(sym, price), 'amount': amount,
+                                  'margin': margin, 'ts': time.time(), 'stage': stage})
+        tr['booked'] = False     # new money in: book 70% again
+        tr['refresh'] = True
+        if order.get('status') == 'closed':
+            tr['dca_stage'] = max(tr['dca_stage'], stage)
+    else:
+        add_exit(tr, amount, price)
+    return True
+
+async def sync_orders(sym, tr):
+    """Read every bot order. Returns (anything filled, an order was cancelled by hand)."""
+    changed = cancelled = False
+    for key in ORDER_KEYS:
+        if not tr.get(key):
+            continue
+        order = await safe_fetch_order(sym, tr[key])
+        if not order:
+            continue
+        changed = apply_fill(sym, tr, key, order) or changed
+        status = order.get('status')
+        if status == 'closed':
+            tr[key] = None
+            if key == 'tp1_order_id':
+                tr['booked'] = True
+        elif status in ('canceled', 'expired', 'rejected'):
+            tr[key] = None
+            # the bot clears its own cancels at once, so 'canceled' here was done by hand
+            if status == 'canceled':
+                cancelled = True
+            elif key in ('tp_order_id', 'tp1_order_id'):
+                tr['refresh'] = True
     save_trades()
-    await move_tp(sym, tr)
+    return changed, cancelled
 
-async def finish_trade(sym, tr, hit_type, exit_price):
+async def cancel_and_settle(sym, tr, key):
+    """Cancel one bot order, counting anything it filled first. False = state unknown."""
+    if not tr.get(key):
+        return True
+    await cancel_order_safe(sym, tr[key])
+    order = await safe_fetch_order(sym, tr[key])
+    if not order or order.get('status') == 'open':
+        return False
+    apply_fill(sym, tr, key, order)
+    if key == 'tp1_order_id' and order.get('status') == 'closed':
+        tr['booked'] = True
+    tr[key] = None
+    save_trades()
+    return True
+
+async def replace_tps(sym, tr):
+    """Place the 70% safety order and the full TP for the current position."""
+    for key in ('tp1_order_id', 'tp_order_id'):
+        if not await cancel_and_settle(sym, tr, key):
+            tr['refresh'] = True
+            return
+    tr['tp'] = stage_tp(sym, tr, tr['dca_stage'], tr['avg_entry'])
+    if (tr['tp'] < tr['avg_entry']) if tr['side'] == 'buy' else (tr['tp'] > tr['avg_entry']):
+        add_tag(tr, f"⚠️ TP{tr['dca_stage'] + 1} is past breakeven: it exits at a loss")
+    size = min(tr['qty'], await position_size(sym))
+    if size <= 0:
+        return
+    close_side = 'sell' if tr['side'] == 'buy' else 'buy'
+    rest = size
+    early = safety_price(sym, tr['side'], tr['avg_entry'], tr['tp'])
+    if early is not None and not tr['booked']:
+        part = round_amount(sym, size * SAFETY_SHARE)
+        if 0 < part < size:
+            order = await place_limit_order(sym, close_side, part, early, 'TP 70%', reduce_only=True)
+            if order:
+                tr['tp1_order_id'] = order['id']
+                rest = size - part
+    order = await place_limit_order(sym, close_side, rest, tr['tp'], 'TP', reduce_only=True)
+    tr['tp_order_id'] = order['id'] if order else None
+    tr['refresh'] = order is None
+    save_trades()
+
+async def finish_trade(sym, tr, hit_type):
     """Cancel leftover orders, record the result and remove the trade."""
-    for key in ('tp_order_id', 'dca1_order_id', 'dca2_order_id'):
-        if not (hit_type == 'TP' and key == 'tp_order_id'):
-            await cancel_order_safe(sym, tr.get(key))
-    await cancel_stop_safe(sym, tr.get('sl_order_id'))
+    for key in ORDER_KEYS:
+        await cancel_order_safe(sym, tr.get(key))
+    if hit_type == 'MANUAL':
+        if tr.get('sl_order_id'):
+            released_stops[sym] = tr['sl_order_id']
+            write_json(RELEASED_FILE, released_stops)
+    else:
+        await cancel_stop_safe(sym, tr.get('sl_order_id'))
 
-    avg = tr['avg_entry']
-    pnl_pct = ((exit_price - avg) if tr['side'] == 'buy' else (avg - exit_price)) / avg * 100
-    pnl_usdt = sum(e['margin'] for e in tr['entries']) * pnl_pct / 100 * tr.get('leverage', LEVERAGE)
+    margin = sum(e['margin'] for e in tr['entries'])
+    pnl_usdt = tr['realized']
+    pnl_pct = pnl_usdt / (margin * tr.get('leverage', LEVERAGE)) * 100
+    exit_price = tr['exit_value'] / tr['exit_qty'] if tr['exit_qty'] else tr['avg_entry']
     save_closed_trade({**tr, 'exit_price': exit_price, 'exit_ts': time.time(), 'hit_type': hit_type,
                        'pnl_pct': pnl_pct, 'pnl_usdt': pnl_usdt, 'closed_at': get_ist_time().isoformat()})
     del open_trades[sym]
     save_trades()
     await edit_telegram_message(tr.get('msg_id_initial'), build_trade_message(
         tr, sym, hit_type, exit_price, pnl_usdt, pnl_pct))
+    if hit_type == 'MANUAL':
+        await send_telegram(f"✋ {sym}: manual change seen. Bot stopped managing it. Check your stop-loss.")
+
+def is_flat(sym, tr):
+    return round_amount(sym, tr['qty']) <= 0 if tr['qty'] > 1e-9 else True
+
+async def after_tp(sym, tr):
+    """Bot quantity is fully sold. A DCA may have filled at the same moment."""
+    for key in ('dca1_order_id', 'dca2_order_id'):
+        if not await cancel_and_settle(sym, tr, key):
+            return              # try again next cycle
+    if not is_flat(sym, tr):    # keep managing and protecting the new fill
+        await replace_tps(sym, tr)
+        await refresh_message(sym, tr)
+    elif await position_size(sym) > 0:
+        await finish_trade(sym, tr, 'MANUAL')   # extra size is not the bot's: keep the stop
+    else:
+        await finish_trade(sym, tr, 'TP')
 
 async def close_trade(sym, hit_type, price):
     try:
         tr = open_trades[sym]
-        if tr.get('tp_order_id'):
-            order = await safe_fetch_order(sym, tr['tp_order_id'])
-            if order and order.get('status') == 'closed':
-                await finish_trade(sym, tr, 'TP', round_price(sym, order.get('average') or order.get('price')))
-                return
-        exit_price = price
+        for key in ORDER_KEYS:
+            if not await cancel_and_settle(sym, tr, key):
+                logging.warning(f"{sym}: could not confirm {key}, closing anyway")
         size = await position_size(sym)
         if size > 0:   # reduceOnly: can never open a reverse position
             close_side = 'sell' if tr['side'] == 'buy' else 'buy'
             order = await exchange.create_order(sym, 'market', close_side, round_amount(sym, size),
                                                 None, {'reduceOnly': True})
-            exit_price = order.get('average') or price
-        await finish_trade(sym, tr, hit_type, round_price(sym, exit_price))
+            price = order.get('average') or price
+        if is_flat(sym, tr):
+            hit_type = 'TP'
+        else:
+            add_exit(tr, tr['qty'], price)
+        await finish_trade(sym, tr, hit_type)
     except Exception as e:
         logging.error(f"Close trade failed {sym}: {e}")
 
@@ -604,22 +752,32 @@ async def check_trade(sym):
         tr = open_trades.get(sym)
         if not tr:
             return
+        upgrade_trade(tr)
 
-        # 1) TP filled?
-        if tr.get('tp_order_id'):
-            order = await safe_fetch_order(sym, tr['tp_order_id'])
-            if order and order.get('status') == 'closed':
-                await finish_trade(sym, tr, 'TP', round_price(sym, order.get('average') or order.get('price')))
-                return
+        # 1) account for fills (partial or full) and spot hand-cancelled orders
+        changed, cancelled = await sync_orders(sym, tr)
+        if is_flat(sym, tr):
+            await after_tp(sym, tr)
+            return
+        size = await position_size(sym)
 
-        # 2) DCA filled?
-        for n in (1, 2):
-            if tr.get(f'dca{n}_order_id'):
-                order = await safe_fetch_order(sym, tr[f'dca{n}_order_id'])
-                if order and order.get('status') == 'closed':
-                    await handle_dca_filled(sym, tr, order, n)
+        # 2) position already closed on Binance (stop-loss or manual)?
+        if size == 0:
+            await close_trade(sym, "SL", (await exchange.fetch_ticker(sym))['last'])
+            return
 
-        # 3) DCA order missing (no funds etc.) and price reached its level: move TP anyway
+        # 3) manual changes
+        if abs(size - tr['qty']) > max(tr['qty'] * 0.001, 1e-9):
+            tr['mismatch'] += 1
+        else:
+            tr['mismatch'] = 0
+        if cancelled or tr['mismatch'] >= MISMATCH_LIMIT:
+            await finish_trade(sym, tr, 'MANUAL')
+            return
+        if tr['mismatch']:
+            return      # wait: Binance may not have updated yet
+
+        # 4) DCA order missing (no funds etc.) and price reached its level: move TP anyway
         if tr.get('plan'):
             price = None
             for n in (1, 2):
@@ -630,19 +788,25 @@ async def check_trade(sym):
                 level = tr[f'dca{n}_level']
                 if (price <= level) if tr['side'] == 'buy' else (price >= level):
                     tr['dca_stage'] = n
+                    tr['refresh'] = changed = True
                     add_tag(tr, f"⚠️ DCA{n} not filled, TP moved to TP{n + 1}")
-                    await move_tp(sym, tr)
 
-        # 4) position already closed on Binance (stop-loss or manual)?
-        if time.time() - position_checked.get(sym, 0) >= POSITION_CHECK_INTERVAL:
-            position_checked[sym] = time.time()
-            if await position_size(sym) == 0:
-                await close_trade(sym, "SL", (await exchange.fetch_ticker(sym))['last'])
-                return
+        # 5) (re)place TP orders when needed
+        if tr.get('refresh') or not tr.get('tp_order_id'):
+            await replace_tps(sym, tr)
+        if changed:
+            await refresh_message(sym, tr)
 
-        # 5) retry a TP order that failed earlier
-        if not tr.get('tp_order_id'):
-            await replace_tp(sym, tr)
+async def check_released():
+    """After you close a hand-managed position, remove the leftover stop."""
+    for sym, algo_id in list(released_stops.items()):
+        if time.time() - position_checked.get(sym, 0) < POSITION_CHECK_INTERVAL:
+            continue
+        position_checked[sym] = time.time()
+        if await position_size(sym) == 0:
+            await cancel_stop_safe(sym, algo_id)
+            released_stops.pop(sym, None)
+            write_json(RELEASED_FILE, released_stops)
 
 async def order_monitor_loop():
     while True:
@@ -651,6 +815,11 @@ async def order_monitor_loop():
                 await check_trade(sym)
             except Exception as e:
                 logging.error(f"Order monitor error {sym}: {e}")
+        try:
+            async with trade_lock:
+                await check_released()
+        except Exception as e:
+            logging.error(f"Released check error: {e}")
         await asyncio.sleep(ORDER_CHECK_INTERVAL)
 
 async def sl_monitor_loop():
@@ -666,6 +835,7 @@ async def sl_monitor_loop():
                         current = tickers.get(sym, {}).get('last')
                         if not tr or not current:
                             continue
+                        upgrade_trade(tr)
                         sl = stop_price(sym, tr['side'], tr['initial_price'])
                         if (current <= sl) if tr['side'] == 'buy' else (current >= sl):
                             await close_trade(sym, "SL", current)
@@ -675,6 +845,7 @@ async def sl_monitor_loop():
 
 async def attach_missing_stops():
     for sym, tr in list(open_trades.items()):
+        upgrade_trade(tr)
         if not tr.get('sl_order_id'):
             tr['sl_order_id'] = await place_stop_order(sym, tr['side'], tr['initial_price'])
     save_trades()
@@ -746,9 +917,14 @@ async def process_symbol(symbol, timeframe):
                 side, source = 'buy', "Exception: huge pump"
                 tags.append("🚀 HUGE PUMP INCOMING")
             elif rising and trend != "BEARISH" and day_change < 0:
+                # universal fixed BUY: never reversed
                 side, source = 'buy', "Exception: DS Rising, 24h negative"
             elif rule_side:
                 side, source = rule_side, f"My rule: Group {group}"
+                if group in REVERSAL_GROUPS and abs(day_change) <= REVERSAL_RANGE_PCT:
+                    side = 'sell' if rule_side == 'buy' else 'buy'
+                    source = f"Group {group} REVERSED (24h near zero)"
+                    tags.append(f"🔄 REVERSAL: Group {group} {rule_side.upper()} → {side.upper()}")
             else:
                 side, source = bot_side, "Old bot rule"
                 tags.append("🔴 NOT IN MY 29 GROUPS - OLD BOT RULE")
@@ -765,6 +941,13 @@ async def process_symbol(symbol, timeframe):
         pending_symbols.add(symbol)
         reserved = True
 
+        # never open on a coin you already hold
+        if await position_size(symbol) > 0:
+            return
+        if symbol in released_stops:   # position gone: remove its old stop first
+            await cancel_stop_safe(symbol, released_stops.pop(symbol))
+            write_json(RELEASED_FILE, released_stops)
+
         entry_price = round_price(symbol, candles[-2][4])
         colour = "Green" if rising else "Red"
         wicks = f"Upper:{upper_w:.1f}% Lower:{lower_w:.1f}%"
@@ -779,7 +962,8 @@ async def process_symbol(symbol, timeframe):
             entry_order = await exchange.create_market_order(symbol, side, amount)
         except ccxt.InsufficientFunds:
             plan = make_plan(symbol, side, rising, entry_price, big)
-            preview = {'plan': plan, 'initial_price': entry_price, 'dca_stage': 0,
+            preview = {'side': side, 'plan': plan, 'initial_price': entry_price, 'dca_stage': 0,
+                       'tp': plan['tps'][0],
                        'entries': [{'price': entry_price, 'amount': amount}],
                        'dca1_level': plan['dca1'], 'dca2_level': plan['dca2']}
             sign = "-" if side == 'buy' else "+"
@@ -798,35 +982,53 @@ async def process_symbol(symbol, timeframe):
                 f"Required Margin: ${ENTRY_CAPITAL:g} (+ ${DCA1_CAPITAL:g} DCA1 + ${DCA2_CAPITAL:g} DCA2) at {LEVERAGE}x"]
             await send_telegram("\n".join(lines))
             return
+        except Exception as e:
+            # a timeout can happen after Binance has filled the order
+            logging.error(f"Entry order error {symbol}: {e}")
+            await asyncio.sleep(3)
+            try:
+                size = await position_size(symbol)
+            except Exception:
+                await send_telegram(f"🚨 {symbol}: entry state UNKNOWN. Check Binance now.")
+                return
+            if size <= 0:
+                return
+            positions = await exchange.fetch_positions([symbol])
+            price = next((p.get('entryPrice') for p in positions if p.get('contracts')), None)
+            entry_order = {'average': price, 'filled': size}
         filled = round_price(symbol, entry_order.get('average') or entry_price)
+        amount = entry_order.get('filled') or amount
 
         plan = make_plan(symbol, side, rising, filled, big)
-        close_side = 'sell' if side == 'buy' else 'buy'
-        sl_id, dca1, dca2, tp_order = await asyncio.gather(
+        sl_id, dca1, dca2 = await asyncio.gather(
             place_stop_order(symbol, side, filled),
             place_limit_order(symbol, side, DCA1_CAPITAL * LEVERAGE / plan['dca1'], plan['dca1'], 'DCA1'),
             place_limit_order(symbol, side, DCA2_CAPITAL * LEVERAGE / plan['dca2'], plan['dca2'], 'DCA2'),
-            place_limit_order(symbol, close_side, amount, plan['tps'][0], 'TP', reduce_only=True),
         )
 
         trade = {
-            'side': side, 'initial_price': filled, 'avg_entry': filled,
+            'side': side, 'initial_price': filled, 'avg_entry': filled, 'qty': amount,
             'entries': [{'price': filled, 'amount': amount, 'margin': ENTRY_CAPITAL, 'ts': time.time(), 'stage': 0}],
             'tp': plan['tps'][0], 'plan': plan, 'dca_stage': 0, 'leverage': LEVERAGE,
             'dca1_level': plan['dca1'], 'dca2_level': plan['dca2'],
-            'tp_order_id': tp_order['id'] if tp_order else None,
+            'tp_order_id': None,
             'dca1_order_id': dca1['id'] if dca1 else None,
             'dca2_order_id': dca2['id'] if dca2 else None,
             'sl_order_id': sl_id, 'msg_id_initial': None, 'open_ts': time.time(),
             'timeframe': timeframe, 'pattern': pattern, 'is_double_sure': is_ds,
             'signal_reason': reason, 'is_reversal': is_reversal or is_ds, 'tags': tags,
             'candle_change_pct': candle_change, 'day_change_pct': day_change,
-            'upper_wick_pct': upper_w, 'lower_wick_pct': lower_w,
+            'upper_wick_pct': upper_w, 'lower_wick_pct': lower_w, 'refresh': True,
         }
+        upgrade_trade(trade)
 
         async with trade_lock:
             open_trades[symbol] = trade   # monitored before we wait on Telegram
             save_trades()
+            try:
+                await replace_tps(symbol, trade)
+            except Exception as e:
+                logging.error(f"TP placement failed {symbol}, will retry: {e}")
         trade['msg_id_initial'] = await send_telegram(build_trade_message(trade, symbol))
         async with trade_lock:
             save_trades()
@@ -882,6 +1084,7 @@ async def main():
     exchange = await initialize_exchange()
     symbols = get_symbols(exchange.markets)
     open_trades.update(read_json(TRADE_FILE, {}))
+    released_stops.update(read_json(RELEASED_FILE, {}))
     eth_history.extend(read_json(ETH_HISTORY_FILE, []))
     await attach_missing_stops()
     await update_eth_trend()

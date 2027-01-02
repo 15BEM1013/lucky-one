@@ -420,7 +420,7 @@ async def eth_filter_loop():
 
 def check_eth_ema_sync(signal_time):
     """Reject if EMA9 and EMA21 moved opposite ways in either of the last 2 steps."""
-    last = [h for h in eth_history if h['time'] < signal_time][-3:]
+    last = [h for h in eth_history if h['time'] <= signal_time][-3:]
     if len(last) < 3:
         return True
     for a, b in zip(last, last[1:]):
@@ -430,7 +430,7 @@ def check_eth_ema_sync(signal_time):
 
 def my_rule(signal_time, trend, pattern, day_change):
     """Returns (group number or None, 'buy'/'sell' or None)."""
-    last = [h for h in eth_history if h['time'] < signal_time][-3:]
+    last = [h for h in eth_history if h['time'] <= signal_time][-3:]
     if len(last) < 3 or any(b['time'] - a['time'] != 3600000 for a, b in zip(last, last[1:])):
         return None, None
 

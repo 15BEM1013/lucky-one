@@ -458,16 +458,16 @@ def make_plan(symbol, side, rising, entry, candle, signal_close):
     o, h, l, c = candle[1:5]
     if rising and side == 'buy':
         dca1, dca2 = o, o * 0.975
-        tps = [entry * 1.01, signal_close, o * 0.997]
+        tps = [entry * 1.01, signal_close, signal_close * 0.9985]
     elif rising:
         dca1, dca2 = entry * 1.01, entry * 1.01 * 1.025
-        tps = [entry * 0.99, signal_close, signal_close * 1.0025]
+        tps = [entry * 0.99, signal_close, o * 1.0015]
     elif side == 'buy':
         dca1, dca2 = entry * 0.99, entry * 0.99 * 0.975
-        tps = [o, (h + l) / 2, c]
+        tps = [o, (h + l) / 2, c * 0.9985]
     else:
         dca1, dca2 = o, o * 1.025
-        tps = [entry * 0.99, c, o * 1.002]
+        tps = [entry * 0.99, c, o * 1.0015]
     return {'dca1': round_price(symbol, dca1), 'dca2': round_price(symbol, dca2),
             'tps': [None if t is None else round_price(symbol, t) for t in tps]}
 
